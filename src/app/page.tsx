@@ -4,7 +4,9 @@ import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { EDITOR_TEMPLATES } from "@/data/presets";
 import { AspectRatio, BrandKit, ProjectItem } from "@/types/editor";
+import { deleteProjectFromDB, listProjectsFromDB } from "@/utils/projectStorage";
 import {
+  Bot,
   FolderKanban,
   Home as HomeIcon,
   LayoutTemplate,
@@ -67,10 +69,17 @@ export default function Home() {
   const [notice, setNotice] = useState("");
 
   useEffect(() => {
-    const id = window.setTimeout(() => {
+    const id = window.setTimeout(async () => {
       try {
+        const dbProjects = await listProjectsFromDB();
         const saved = localStorage.getItem(STORAGE_PROJECTS_KEY);
-        if (saved) setProjects(JSON.parse(saved));
+        const localProjects: ProjectItem[] = saved ? JSON.parse(saved) : DEFAULT_PROJECTS;
+        const mergedMap = new Map<string, ProjectItem>();
+        [...dbProjects, ...localProjects].forEach((p) => {
+          if (!mergedMap.has(p.id)) mergedMap.set(p.id, p);
+        });
+        setProjects(Array.from(mergedMap.values()));
+
         const savedBrand = localStorage.getItem(STORAGE_BRAND_KEY);
         if (savedBrand) setBrandKit(JSON.parse(savedBrand));
       } catch {
@@ -123,12 +132,13 @@ export default function Home() {
     setProjectName("");
     setShowModal(false);
     router.push(
-      `/editor?name=${encodeURIComponent(name)}&ratio=${encodeURIComponent(projectRatio)}`
+      `/editor?id=${encodeURIComponent(newProject.id)}&name=${encodeURIComponent(name)}&ratio=${encodeURIComponent(projectRatio)}`
     );
   }
 
   function openProject(project: ProjectItem) {
     const params = new URLSearchParams({
+      id: project.id,
       name: project.name,
       ratio: project.aspectRatio,
     });
@@ -140,6 +150,7 @@ export default function Home() {
 
   function deleteProject(id: string) {
     saveProjects(projects.filter((p) => p.id !== id));
+    deleteProjectFromDB(id);
     setNotice("Project removed.");
   }
 
@@ -240,6 +251,16 @@ export default function Home() {
                       templates, voiceover recorder, filters, and instant export.
                     </p>
                     <div className="mt-6 flex flex-wrap gap-3">
+                      <button
+                        onClick={() =>
+                          router.push(
+                            `/editor?id=${encodeURIComponent(`proj-${Date.now()}`)}&name=${encodeURIComponent("AI Video Project")}&tab=ai`
+                          )
+                        }
+                        className="flex items-center gap-2 rounded-xl bg-gradient-to-r from-violet-500 to-fuchsia-600 px-6 py-3 text-sm font-bold text-white shadow-lg transition hover:from-violet-400 hover:to-fuchsia-500"
+                      >
+                        <Bot className="h-4 w-4" /> Create with AI (Free)
+                      </button>
                       <button
                         onClick={() => setShowModal(true)}
                         className="rounded-xl bg-white px-6 py-3 text-sm font-bold text-[#17152e] transition hover:bg-violet-100"

@@ -18,7 +18,13 @@ import {
   TextLayer,
 } from "@/types/editor";
 import { exportProjectVideo } from "@/utils/exportVideo";
-import { ArrowLeft, Pause, Play, Redo2, SkipBack, Undo2 } from "lucide-react";
+import {
+  AiCommandAction,
+  AiGeneratedProject,
+  generateTimedCaptions,
+} from "@/utils/aiEngine";
+import { loadProjectFromDB, saveProjectToDB } from "@/utils/projectStorage";
+import { ArrowLeft, Check, Pause, Play, Redo2, Save, SkipBack, Undo2 } from "lucide-react";
 
 type EditorSnapshot = {
   clips: MediaClip[];
@@ -78,7 +84,12 @@ function getInitialTemplateState(templateId: string | null, ratioParam: string |
 
 function EditorWorkspace() {
   const searchParams = useSearchParams();
-  const projectName = searchParams.get("name") || "Untitled Project";
+  const [projectId] = useState(
+    () => searchParams.get("id") || `proj-${Date.now()}`
+  );
+  const [projectName, setProjectName] = useState(
+    () => searchParams.get("name") || "Untitled Project"
+  );
   const initialState = useMemo(
     () => getInitialTemplateState(searchParams.get("template"), searchParams.get("ratio")),
     [searchParams]
@@ -93,7 +104,9 @@ function EditorWorkspace() {
   const [undoStack, setUndoStack] = useState<EditorSnapshot[]>([]);
   const [redoStack, setRedoStack] = useState<EditorSnapshot[]>([]);
 
-  const [activeTab, setActiveTab] = useState<EditorTab>("Media");
+  const [activeTab, setActiveTab] = useState<EditorTab>(() =>
+    searchParams.get("tab") === "ai" ? "AI Studio" : "Media"
+  );
   const [selectedTarget, setSelectedTarget] = useState<{
     type: "clip" | "text" | "sticker" | "audio";
     id: string;
@@ -104,6 +117,59 @@ function EditorWorkspace() {
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
   const [statusMsg, setStatusMsg] = useState("");
+  const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "idle">("idle");
+  const hasLoadedRef = useRef(false);
+
+  // Load saved project from IndexedDB if ?id=... is present
+  useEffect(() => {
+    const idParam = searchParams.get("id");
+    if (!idParam) {
+      hasLoadedRef.current = true;
+      return;
+    }
+    let cancelled = false;
+    loadProjectFromDB(idParam).then((saved) => {
+      if (cancelled) return;
+      if (saved) {
+        setProjectName(saved.name);
+        setAspectRatio(saved.aspectRatio);
+        setClips(saved.clips);
+        setTexts(saved.texts);
+        setStickers(saved.stickers);
+        setAudioTracks(saved.audioTracks);
+        setSaveStatus("saved");
+      }
+      hasLoadedRef.current = true;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [searchParams]);
+
+  // Auto-save project to IndexedDB whenever edits happen
+  useEffect(() => {
+    if (!hasLoadedRef.current) return;
+    if (clips.length === 0 && texts.length === 0 && stickers.length === 0 && audioTracks.length === 0) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setSaveStatus("saving");
+      saveProjectToDB({
+        id: projectId,
+        name: projectName,
+        aspectRatio,
+        updatedAt: new Date().toLocaleString(),
+        gradient: "from-violet-600 to-indigo-900",
+        clips,
+        texts,
+        stickers,
+        audioTracks,
+      })
+        .then(() => setSaveStatus("saved"))
+        .catch(() => setSaveStatus("idle"));
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [projectId, projectName, aspectRatio, clips, texts, stickers, audioTracks]);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioElsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
@@ -557,6 +623,75 @@ function EditorWorkspace() {
     }
   }
 
+  function handleApplyAiProject(proj: AiGeneratedProject) {
+    pushHistory();
+    setAspectRatio(proj.aspectRatio);
+    setClips(proj.clips);
+    setTexts(proj.texts);
+    setStickers(proj.stickers);
+    setCurrentTime(0);
+    setStatusMsg("AI Video generated! Press Play to preview.");
+  }
+
+  function handleExecuteAiCommand(action: AiCommandAction) {
+    pushHistory();
+    if (action.setRatio) setAspectRatio(action.setRatio);
+    if (action.setFilter && selectedClip) {
+      setClips((prev) =>
+        prev.map((c) => (c.id === selectedClip.id ? { ...c, filter: action.setFilter! } : c))
+      );
+    }
+    if (action.setTransition && selectedClip) {
+      setClips((prev) =>
+        prev.map((c) =>
+          c.id === selectedClip.id ? { ...c, transition: action.setTransition! } : c
+        )
+      );
+    }
+    if (action.setSpeed && selectedClip) {
+      setClips((prev) =>
+        prev.map((c) => (c.id === selectedClip.id ? { ...c, speed: action.setSpeed! } : c))
+      );
+    }
+    if (action.addText) {
+      handleAddText(action.addText, "impact", "#ffffff", "rgba(0,0,0,0.65)", "pop");
+    }
+    if (action.addSticker) {
+      const isBadge = action.addSticker === "SUBSCRIBE";
+      handleAddSticker(
+        action.addSticker,
+        isBadge ? "badge" : "emoji",
+        isBadge ? "#dc2626" : undefined,
+        isBadge ? "#ffffff" : undefined
+      );
+    }
+    setStatusMsg(action.reply);
+  }
+
+  function handleGenerateCaptions(script: string) {
+    pushHistory();
+    const caps = generateTimedCaptions(script, totalDuration || 6);
+    setTexts((prev) => [...prev, ...caps]);
+    setStatusMsg(`${caps.length} timed captions added!`);
+  }
+
+  async function handleManualSave() {
+    setSaveStatus("saving");
+    await saveProjectToDB({
+      id: projectId,
+      name: projectName,
+      aspectRatio,
+      updatedAt: new Date().toLocaleString(),
+      gradient: "from-violet-600 to-indigo-900",
+      clips,
+      texts,
+      stickers,
+      audioTracks,
+    });
+    setSaveStatus("saved");
+    setStatusMsg("Project saved to browser storage!");
+  }
+
   const selectedClip =
     selectedTarget?.type === "clip"
       ? clips.find((c) => c.id === selectedTarget.id) || activeClip
@@ -592,6 +727,23 @@ function EditorWorkspace() {
         </div>
 
         <div className="flex items-center gap-2">
+          {saveStatus === "saved" && (
+            <span className="hidden items-center gap-1 rounded-lg bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-300 sm:inline-flex">
+              <Check className="h-3 w-3" /> Saved
+            </span>
+          )}
+          {saveStatus === "saving" && (
+            <span className="hidden rounded-lg bg-white/5 px-2.5 py-1 text-[11px] text-gray-400 sm:inline-block">
+              Saving...
+            </span>
+          )}
+          <button
+            onClick={handleManualSave}
+            title="Save project"
+            className="flex items-center gap-1 rounded-lg border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20"
+          >
+            <Save className="h-3.5 w-3.5" /> Save
+          </button>
           <button
             onClick={handleUndo}
             disabled={undoStack.length === 0}
@@ -622,11 +774,15 @@ function EditorWorkspace() {
         <LeftSidebar
           activeTab={activeTab}
           onTabChange={setActiveTab}
+          aspectRatio={aspectRatio}
           clips={clips}
           activeClip={selectedClip}
           onUploadMedia={handleUploadMedia}
           onAddColorSlide={handleAddColorSlide}
           onApplyTemplate={handleApplyTemplate}
+          onApplyAiProject={handleApplyAiProject}
+          onExecuteAiCommand={handleExecuteAiCommand}
+          onGenerateCaptions={handleGenerateCaptions}
           onAddText={handleAddText}
           onAddSticker={handleAddSticker}
           onUpdateClip={(id, patch) =>

@@ -18,7 +18,11 @@ import {
   TransitionType,
 } from "@/types/editor";
 import { BUILTIN_SOUNDS, BuiltinSoundId, generateBuiltinSound } from "@/utils/audioSynth";
+import { AiCommandAction, AiGeneratedProject } from "@/utils/aiEngine";
+import { AspectRatio } from "@/types/editor";
+import AiCopilotPanel from "./AiCopilotPanel";
 import {
+  Bot,
   Film,
   LayoutTemplate,
   Type,
@@ -34,6 +38,7 @@ import {
 } from "lucide-react";
 
 export type EditorTab =
+  | "AI Studio"
   | "Media"
   | "Templates"
   | "Text"
@@ -45,11 +50,15 @@ export type EditorTab =
 interface LeftSidebarProps {
   activeTab: EditorTab;
   onTabChange: (tab: EditorTab) => void;
+  aspectRatio: AspectRatio;
   clips: MediaClip[];
   activeClip: MediaClip | null;
   onUploadMedia: (files: FileList | null) => void;
   onAddColorSlide: () => void;
   onApplyTemplate: (template: EditorTemplate) => void;
+  onApplyAiProject: (proj: AiGeneratedProject) => void;
+  onExecuteAiCommand: (action: AiCommandAction) => void;
+  onGenerateCaptions: (script: string) => void;
   onAddText: (text: string, fontFamily: "sans" | "serif" | "mono" | "impact", color: string, bgColor: string, anim: LayerAnimation) => void;
   onAddSticker: (content: string, kind: "emoji" | "badge", bgColor?: string, textColor?: string) => void;
   onUpdateClip: (id: string, patch: Partial<MediaClip>) => void;
@@ -58,6 +67,7 @@ interface LeftSidebarProps {
 }
 
 const TABS: { id: EditorTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+  { id: "AI Studio", label: "AI Studio", icon: Bot },
   { id: "Media", label: "Media", icon: Film },
   { id: "Templates", label: "Templates", icon: LayoutTemplate },
   { id: "Text", label: "Text", icon: Type },
@@ -70,11 +80,15 @@ const TABS: { id: EditorTab; label: string; icon: React.ComponentType<{ classNam
 export default function LeftSidebar({
   activeTab,
   onTabChange,
+  aspectRatio,
   clips,
   activeClip,
   onUploadMedia,
   onAddColorSlide,
   onApplyTemplate,
+  onApplyAiProject,
+  onExecuteAiCommand,
+  onGenerateCaptions,
   onAddText,
   onAddSticker,
   onUpdateClip,
@@ -168,6 +182,15 @@ export default function LeftSidebar({
       {/* Active Panel Content (Visible on BOTH mobile & desktop!) */}
       <div className="max-h-[340px] flex-1 overflow-y-auto p-4 lg:max-h-none lg:w-64">
         <h3 className="mb-3 text-sm font-semibold text-white">{activeTab}</h3>
+
+        {activeTab === "AI Studio" && (
+          <AiCopilotPanel
+            aspectRatio={aspectRatio}
+            onApplyAiProject={onApplyAiProject}
+            onExecuteAiCommand={onExecuteAiCommand}
+            onGenerateCaptions={onGenerateCaptions}
+          />
+        )}
 
         {activeTab === "Media" && (
           <div className="space-y-3">
