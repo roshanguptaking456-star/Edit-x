@@ -1,1039 +1,761 @@
-
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import LeftSidebar, { EditorTab } from "@/components/editor/LeftSidebar";
+import PreviewStage from "@/components/editor/PreviewStage";
+import RightInspector from "@/components/editor/RightInspector";
+import Timeline from "@/components/editor/Timeline";
+import { DEFAULT_ADJUSTMENTS, EDITOR_TEMPLATES } from "@/data/presets";
+import {
+  AspectRatio,
+  AudioTrackItem,
+  EditorTemplate,
+  LayerAnimation,
+  MediaClip,
+  StickerLayer,
+  TextLayer,
+} from "@/types/editor";
+import { exportProjectVideo } from "@/utils/exportVideo";
+import { ArrowLeft, Pause, Play, Redo2, SkipBack, Undo2 } from "lucide-react";
 
-function formatTime(seconds: number) {
-  if (!Number.isFinite(seconds)) return "00:00";
+type EditorSnapshot = {
+  clips: MediaClip[];
+  texts: TextLayer[];
+  stickers: StickerLayer[];
+  audioTracks: AudioTrackItem[];
+  aspectRatio: AspectRatio;
+};
 
-  const minutes = Math.floor(seconds / 60);
-  const remaining = Math.floor(seconds % 60);
-
-  return `${String(minutes).padStart(2, "0")}:${String(
-    remaining
-  ).padStart(2, "0")}`;
+function formatTime(sec: number) {
+  if (!Number.isFinite(sec) || sec < 0) return "00:00";
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
-export default function EditorPage() {
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [videoFile, setVideoFile] = useState<File | null>(null);
-  const [videoUrl, setVideoUrl] = useState("");
-  const [mediaFiles, setMediaFiles] = useState<File[]>([]);
-  const [audioFiles, setAudioFiles] = useState<File[]>([]);
-const [audioUrl, setAudioUrl] = useState("");
-const [audioPlaying, setAudioPlaying] = useState(false);
-const audioRef = useRef<HTMLAudioElement>(null);
-const audioContextRef = useRef<AudioContext | null>(null);
-const audioSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
-const audioDestinationRef = useRef<MediaStreamAudioDestinationNode | null>(null);
-  const [imageUrl, setImageUrl] = useState("");
-  const [overlayText, setOverlayText] = useState("");
-const [textColor, setTextColor] = useState("#ffffff");
-const [textSize, setTextSize] = useState(32);
-  const [duration, setDuration] = useState(0);
+function getInitialTemplateState(templateId: string | null, ratioParam: string | null) {
+  const tpl = templateId ? EDITOR_TEMPLATES.find((t) => t.id === templateId) : null;
+  const aspectRatio: AspectRatio =
+    ratioParam === "9:16" || ratioParam === "1:1" || ratioParam === "4:5" || ratioParam === "16:9"
+      ? ratioParam
+      : tpl?.aspectRatio || "16:9";
+
+  if (!tpl) {
+    return {
+      aspectRatio,
+      clips: [] as MediaClip[],
+      texts: [] as TextLayer[],
+      stickers: [] as StickerLayer[],
+    };
+  }
+
+  return {
+    aspectRatio,
+    clips: [
+      {
+        id: `clip-tpl-${tpl.id}`,
+        name: `${tpl.name} BG`,
+        type: "color" as const,
+        url: "",
+        bgGradient: tpl.gradient,
+        duration: tpl.duration,
+        trimStart: 0,
+        trimEnd: tpl.duration,
+        volume: 1,
+        muted: false,
+        speed: 1,
+        filter: tpl.filter,
+        adjustments: { ...DEFAULT_ADJUSTMENTS },
+        transition: tpl.transition,
+      },
+    ],
+    texts: tpl.texts.map((t, i) => ({ ...t, id: `txt-tpl-${i}-${Date.now()}` })),
+    stickers: tpl.stickers.map((s, i) => ({ ...s, id: `stk-tpl-${i}-${Date.now()}` })),
+  };
+}
+
+function EditorWorkspace() {
+  const searchParams = useSearchParams();
+  const projectName = searchParams.get("name") || "Untitled Project";
+  const initialState = useMemo(
+    () => getInitialTemplateState(searchParams.get("template"), searchParams.get("ratio")),
+    [searchParams]
+  );
+
+  const [aspectRatio, setAspectRatio] = useState<AspectRatio>(initialState.aspectRatio);
+  const [clips, setClips] = useState<MediaClip[]>(initialState.clips);
+  const [texts, setTexts] = useState<TextLayer[]>(initialState.texts);
+  const [stickers, setStickers] = useState<StickerLayer[]>(initialState.stickers);
+  const [audioTracks, setAudioTracks] = useState<AudioTrackItem[]>([]);
+
+  const [undoStack, setUndoStack] = useState<EditorSnapshot[]>([]);
+  const [redoStack, setRedoStack] = useState<EditorSnapshot[]>([]);
+
+  const [activeTab, setActiveTab] = useState<EditorTab>("Media");
+  const [selectedTarget, setSelectedTarget] = useState<{
+    type: "clip" | "text" | "sticker" | "audio";
+    id: string;
+  } | null>(null);
+
   const [currentTime, setCurrentTime] = useState(0);
   const [playing, setPlaying] = useState(false);
-  const [activePanel, setActivePanel] = useState("Media");
-  const [aspectRatio, setAspectRatio] = useState("16:9");
-  const [selectedEffect, setSelectedEffect] = useState("none");
-  const [selectedTransition, setSelectedTransition] = useState("none");
-const [selectedSticker, setSelectedSticker] = useState("");
-const [isExporting, setIsExporting] = useState(false);
-const [exportProgress, setExportProgress] = useState(0);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState(0);
+  const [statusMsg, setStatusMsg] = useState("");
 
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioElsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
+  const rafRef = useRef<number | null>(null);
+  const lastFramePerfRef = useRef<number>(0);
+
+  const pushHistory = useCallback(() => {
+    setUndoStack((prev) => [
+      ...prev.slice(-19),
+      { clips, texts, stickers, audioTracks, aspectRatio },
+    ]);
+    setRedoStack([]);
+  }, [clips, texts, stickers, audioTracks, aspectRatio]);
+
+  const handleUndo = useCallback(() => {
+    if (undoStack.length === 0) return;
+    const prev = undoStack[undoStack.length - 1];
+    setRedoStack((r) => [...r, { clips, texts, stickers, audioTracks, aspectRatio }]);
+    setUndoStack((u) => u.slice(0, -1));
+    setClips(prev.clips);
+    setTexts(prev.texts);
+    setStickers(prev.stickers);
+    setAudioTracks(prev.audioTracks);
+    setAspectRatio(prev.aspectRatio);
+  }, [undoStack, clips, texts, stickers, audioTracks, aspectRatio]);
+
+  const handleRedo = useCallback(() => {
+    if (redoStack.length === 0) return;
+    const next = redoStack[redoStack.length - 1];
+    setUndoStack((u) => [...u, { clips, texts, stickers, audioTracks, aspectRatio }]);
+    setRedoStack((r) => r.slice(0, -1));
+    setClips(next.clips);
+    setTexts(next.texts);
+    setStickers(next.stickers);
+    setAudioTracks(next.audioTracks);
+    setAspectRatio(next.aspectRatio);
+  }, [redoStack, clips, texts, stickers, audioTracks, aspectRatio]);
+
+  // Compute total duration and active clip at currentTime
+  const { totalDuration, activeClip, clipLocalTime } = useMemo(() => {
+    let cursor = 0;
+    let foundClip: MediaClip | null = null;
+    let localT = 0;
+
+    for (const c of clips) {
+      const dur = Math.max(0.2, (c.trimEnd - c.trimStart) / (c.speed || 1));
+      if (currentTime >= cursor && currentTime < cursor + dur && !foundClip) {
+        foundClip = c;
+        localT = currentTime - cursor;
+      }
+      cursor += dur;
+    }
+
+    if (!foundClip && clips.length > 0) {
+      foundClip = clips[clips.length - 1];
+      localT = Math.max(0, (foundClip.trimEnd - foundClip.trimStart) / (foundClip.speed || 1));
+    }
+
+    return {
+      totalDuration: Number(cursor.toFixed(2)),
+      activeClip: foundClip,
+      clipLocalTime: localT,
+    };
+  }, [clips, currentTime]);
+
+  // Sync HTMLAudioElement map with audioTracks
   useEffect(() => {
-    if (!videoFile) {
-      setVideoUrl("");
+    const map = audioElsRef.current;
+    const currentIds = new Set(audioTracks.map((a) => a.id));
+    for (const [id, el] of map.entries()) {
+      if (!currentIds.has(id)) {
+        el.pause();
+        map.delete(id);
+      }
+    }
+    for (const track of audioTracks) {
+      let el = map.get(track.id);
+      if (!el) {
+        el = new Audio(track.url);
+        map.set(track.id, el);
+      }
+      el.volume = track.muted ? 0 : track.volume;
+    }
+  }, [audioTracks]);
+
+  // Master playback loop
+  useEffect(() => {
+    if (!playing) {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      if (videoRef.current && !videoRef.current.paused) videoRef.current.pause();
+      audioElsRef.current.forEach((el) => {
+        if (!el.paused) el.pause();
+      });
       return;
     }
 
-    const url = URL.createObjectURL(videoFile);
-    setVideoUrl(url);
+    if (totalDuration <= 0) return;
 
-    return () => URL.revokeObjectURL(url);
-  }, [videoFile]);
+    lastFramePerfRef.current = performance.now();
 
+    const tick = (now: number) => {
+      const dt = (now - lastFramePerfRef.current) / 1000;
+      lastFramePerfRef.current = now;
+
+      setCurrentTime((prev) => {
+        const next = prev + dt;
+        if (next >= totalDuration) {
+          setPlaying(false);
+          return 0;
+        }
+        return next;
+      });
+
+      rafRef.current = requestAnimationFrame(tick);
+    };
+
+    rafRef.current = requestAnimationFrame(tick);
+    return () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    };
+  }, [playing, totalDuration]);
+
+  // Sync <video> and <audio> elements with currentTime while playing
   useEffect(() => {
-    setPlaying(false);
-    setCurrentTime(0);
-    setDuration(0);
-  }, [videoFile]);
-
-  async function togglePlayback() {
-    const video = videoRef.current;
-    if (!video) return;
-
-    if (video.paused) {
-      try {
-        await video.play();
-      } catch {
-        setPlaying(false);
+    const vid = videoRef.current;
+    if (vid && activeClip?.type === "video") {
+      vid.playbackRate = activeClip.speed || 1;
+      vid.volume = activeClip.muted ? 0 : activeClip.volume;
+      const targetVidTime = activeClip.trimStart + clipLocalTime * (activeClip.speed || 1);
+      if (Math.abs(vid.currentTime - targetVidTime) > 0.35) {
+        vid.currentTime = targetVidTime;
       }
-    } else {
-      video.pause();
+      if (playing && vid.paused) {
+        vid.play().catch(() => {});
+      } else if (!playing && !vid.paused) {
+        vid.pause();
+      }
     }
-  }
-async function exportVideo() {
-  const video = videoRef.current;
 
-  if (!video || !video.videoWidth || !video.videoHeight) {
-    alert("Please import a video before exporting.");
-    return;
-  }
-
-  if (!("MediaRecorder" in window)) {
-    alert("Video export is not supported in this browser.");
-    return;
-  }
-
-  setIsExporting(true);
-  setExportProgress(0);
-
-  try {
-    const canvas = canvasRef.current;
-    if (!canvas) throw new Error("Export canvas not found.");
-
-    const context = canvas.getContext("2d");
-    if (!context) throw new Error("Canvas is not supported.");
-
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-
-    const stream = canvas.captureStream(30);
-    const audioElement = audioRef.current;
-
-if (audioUrl && audioElement) {
-  if (!audioContextRef.current) {
-    audioContextRef.current = new AudioContext();
-  }
-
-  const audioContext = audioContextRef.current;
-
-  if (!audioSourceRef.current) {
-    audioSourceRef.current =
-      audioContext.createMediaElementSource(audioElement);
-
-    audioSourceRef.current.connect(audioContext.destination);
-  }
-
-  if (!audioDestinationRef.current) {
-    audioDestinationRef.current =
-      audioContext.createMediaStreamDestination();
-
-    audioSourceRef.current.connect(audioDestinationRef.current);
-  }
-
-  await audioContext.resume();
-
-  audioDestinationRef.current.stream
-    .getAudioTracks()
-    .forEach((track) => stream.addTrack(track));
-}
-    const chunks: BlobPart[] = [];
-
-    const recorder = new MediaRecorder(stream, {
-      mimeType: "video/webm",
+    audioTracks.forEach((track) => {
+      const el = audioElsRef.current.get(track.id);
+      if (!el) return;
+      const inRange =
+        currentTime >= track.startTime &&
+        currentTime <= track.startTime + track.duration;
+      if (playing && inRange && !track.muted) {
+        const targetT = currentTime - track.startTime;
+        if (Math.abs(el.currentTime - targetT) > 0.4) {
+          el.currentTime = targetT;
+        }
+        if (el.paused) el.play().catch(() => {});
+      } else if (!el.paused) {
+        el.pause();
+      }
     });
+  }, [playing, currentTime, activeClip, clipLocalTime, audioTracks]);
 
-    recorder.ondataavailable = (event) => {
-      if (event.data.size > 0) chunks.push(event.data);
-    };
-
-    recorder.onstop = () => {
-      if (audioRef.current) {
-  audioRef.current.pause();
-  audioRef.current.currentTime = 0;
-}
-      const blob = new Blob(chunks, { type: "video/webm" });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-
-      link.href = url;
-      link.download = "edited-video.webm";
-      link.click();
-
-      URL.revokeObjectURL(url);
-      stream.getTracks().forEach((track) => track.stop());
-      setIsExporting(false);
-      setExportProgress(100);
-    };
-
-    recorder.start();
-
-    const drawFrame = () => {
-      if (video.ended || video.paused) {
-        if (recorder.state === "recording") recorder.stop();
+  // Spacebar play/pause shortcut
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
         return;
       }
-
-      context.filter = getComputedStyle(video).filter || "none";
-      context.drawImage(video, 0, 0, canvas.width, canvas.height);
-      if (overlayText.trim()) {
-  context.font = `bold ${textSize}px Arial`;
-  context.fillStyle = textColor;
-  context.textAlign = "center";
-  context.textBaseline = "middle";
-  context.shadowColor = "rgba(0,0,0,0.8)";
-  context.shadowBlur = 6;
-  context.fillText(
-    overlayText,
-    canvas.width / 2,
-    canvas.height / 2,
-    canvas.width * 0.9
-  );
-  context.shadowBlur = 0;
-}
-
-if (selectedSticker) {
-  context.font = `${Math.min(canvas.width * 0.15, 100)}px Arial`;
-  context.textAlign = "center";
-  context.fillText(
-    selectedSticker,
-    canvas.width / 2,
-    canvas.height * 0.25
-  );
-}
-      context.filter = "none";
-
-      requestAnimationFrame(drawFrame);
-    };
-
-    video.currentTime = 0;
-
-if (audioUrl && audioElement) {
-  audioElement.currentTime = 0;
-  await audioElement.play();
-}
-
-await video.play();
-drawFrame();
-
-    const updateProgress = () => {
-      if (video.duration > 0) {
-        setExportProgress(
-          Math.min(99, Math.round((video.currentTime / video.duration) * 100))
-        );
-      }
-
-      if (!video.ended && !video.paused) {
-        requestAnimationFrame(updateProgress);
+      if (e.code === "Space") {
+        e.preventDefault();
+        if (totalDuration > 0) setPlaying((p) => !p);
       }
     };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [totalDuration]);
 
-    updateProgress();
-  } catch (error) {
-    console.error(error);
-    alert("Export failed. Please try again.");
-    setIsExporting(false);
+  function handleUploadMedia(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    pushHistory();
+
+    Array.from(files).forEach((file) => {
+      const url = URL.createObjectURL(file);
+      if (file.type.startsWith("video/")) {
+        const probe = document.createElement("video");
+        probe.src = url;
+        probe.onloadedmetadata = () => {
+          const dur = Number.isFinite(probe.duration) && probe.duration > 0 ? probe.duration : 5;
+          const newClip: MediaClip = {
+            id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            name: file.name,
+            type: "video",
+            url,
+            duration: dur,
+            trimStart: 0,
+            trimEnd: dur,
+            volume: 1,
+            muted: false,
+            speed: 1,
+            filter: "none",
+            adjustments: { ...DEFAULT_ADJUSTMENTS },
+            transition: "none",
+          };
+          setClips((prev) => [...prev, newClip]);
+          setSelectedTarget({ type: "clip", id: newClip.id });
+        };
+      } else if (file.type.startsWith("image/")) {
+        const newClip: MediaClip = {
+          id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: file.name,
+          type: "image",
+          url,
+          duration: 5,
+          trimStart: 0,
+          trimEnd: 5,
+          volume: 1,
+          muted: false,
+          speed: 1,
+          filter: "none",
+          adjustments: { ...DEFAULT_ADJUSTMENTS },
+          transition: "fade",
+        };
+        setClips((prev) => [...prev, newClip]);
+        setSelectedTarget({ type: "clip", id: newClip.id });
+      }
+    });
   }
-}
-  function handleSeek(value: string) {
-    const time = Number(value);
-    setCurrentTime(time);
 
-    if (videoRef.current) {
-      videoRef.current.currentTime = time;
+  function handleAddColorSlide() {
+    pushHistory();
+    const gradients = [
+      "linear-gradient(135deg, #4f46e5, #9333ea)",
+      "linear-gradient(135deg, #0ea5e9, #2563eb)",
+      "linear-gradient(135deg, #e11d48, #ea580c)",
+    ];
+    const newClip: MediaClip = {
+      id: `clip-slide-${Date.now()}`,
+      name: `Slide ${clips.length + 1}`,
+      type: "color",
+      url: "",
+      bgGradient: gradients[clips.length % gradients.length],
+      duration: 5,
+      trimStart: 0,
+      trimEnd: 5,
+      volume: 1,
+      muted: false,
+      speed: 1,
+      filter: "none",
+      adjustments: { ...DEFAULT_ADJUSTMENTS },
+      transition: "fade",
+    };
+    setClips((prev) => [...prev, newClip]);
+    setSelectedTarget({ type: "clip", id: newClip.id });
+  }
+
+  function handleApplyTemplate(tpl: EditorTemplate) {
+    pushHistory();
+    setAspectRatio(tpl.aspectRatio);
+    setClips((prev) =>
+      prev.length > 0
+        ? prev.map((c, idx) =>
+            idx === 0 ? { ...c, filter: tpl.filter, transition: tpl.transition } : c
+          )
+        : [
+            {
+              id: `clip-tpl-${Date.now()}`,
+              name: `${tpl.name} BG`,
+              type: "color",
+              url: "",
+              bgGradient: tpl.gradient,
+              duration: tpl.duration,
+              trimStart: 0,
+              trimEnd: tpl.duration,
+              volume: 1,
+              muted: false,
+              speed: 1,
+              filter: tpl.filter,
+              adjustments: { ...DEFAULT_ADJUSTMENTS },
+              transition: tpl.transition,
+            },
+          ]
+    );
+    setTexts(tpl.texts.map((t, i) => ({ ...t, id: `txt-${Date.now()}-${i}` })));
+    setStickers(tpl.stickers.map((s, i) => ({ ...s, id: `stk-${Date.now()}-${i}` })));
+    setCurrentTime(0);
+    setStatusMsg(`Template "${tpl.name}" applied!`);
+  }
+
+  function handleAddText(
+    text: string,
+    fontFamily: "sans" | "serif" | "mono" | "impact",
+    color: string,
+    bgColor: string,
+    animation: LayerAnimation
+  ) {
+    pushHistory();
+    const dur = Math.max(5, totalDuration || 5);
+    const layer: TextLayer = {
+      id: `txt-${Date.now()}`,
+      text,
+      x: 50,
+      y: 50,
+      fontSize: 34,
+      color,
+      bgColor,
+      fontFamily,
+      bold: true,
+      animation,
+      startTime: Math.min(currentTime, dur - 0.5),
+      endTime: dur,
+      rotation: 0,
+      opacity: 1,
+    };
+    setTexts((prev) => [...prev, layer]);
+    setSelectedTarget({ type: "text", id: layer.id });
+  }
+
+  function handleAddSticker(
+    content: string,
+    kind: "emoji" | "badge",
+    bgColor?: string,
+    textColor?: string
+  ) {
+    pushHistory();
+    const dur = Math.max(5, totalDuration || 5);
+    const layer: StickerLayer = {
+      id: `stk-${Date.now()}`,
+      content,
+      kind,
+      x: 50,
+      y: 28,
+      size: kind === "badge" ? 18 : 48,
+      rotation: 0,
+      opacity: 1,
+      bgColor,
+      textColor,
+      animation: "pop",
+      startTime: Math.min(currentTime, dur - 0.5),
+      endTime: dur,
+    };
+    setStickers((prev) => [...prev, layer]);
+    setSelectedTarget({ type: "sticker", id: layer.id });
+  }
+
+  function handleUploadAudio(files: FileList | null) {
+    if (!files) return;
+    pushHistory();
+    Array.from(files).forEach((file) => {
+      if (!file.type.startsWith("audio/")) return;
+      const url = URL.createObjectURL(file);
+      const probe = new Audio(url);
+      probe.onloadedmetadata = () => {
+        const dur = Number.isFinite(probe.duration) && probe.duration > 0 ? probe.duration : 10;
+        const item: AudioTrackItem = {
+          id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: file.name,
+          url,
+          source: "upload",
+          volume: 0.85,
+          muted: false,
+          startTime: 0,
+          duration: dur,
+        };
+        setAudioTracks((prev) => [...prev, item]);
+        setSelectedTarget({ type: "audio", id: item.id });
+      };
+    });
+  }
+
+  function handleAddAudioFromBlob(
+    name: string,
+    url: string,
+    duration: number,
+    source: "voiceover" | "sfx"
+  ) {
+    pushHistory();
+    const item: AudioTrackItem = {
+      id: `aud-${Date.now()}`,
+      name,
+      url,
+      source,
+      volume: 0.9,
+      muted: false,
+      startTime: source === "sfx" ? currentTime : 0,
+      duration,
+    };
+    setAudioTracks((prev) => [...prev, item]);
+    setSelectedTarget({ type: "audio", id: item.id });
+  }
+
+  function handleMoveClip(id: string, dir: -1 | 1) {
+    const idx = clips.findIndex((c) => c.id === id);
+    if (idx < 0) return;
+    const targetIdx = idx + dir;
+    if (targetIdx < 0 || targetIdx >= clips.length) return;
+    pushHistory();
+    const copy = [...clips];
+    const [removed] = copy.splice(idx, 1);
+    copy.splice(targetIdx, 0, removed);
+    setClips(copy);
+  }
+
+  function handleSplitClip(id: string) {
+    const idx = clips.findIndex((c) => c.id === id);
+    if (idx < 0) return;
+    const target = clips[idx];
+    const dur = target.trimEnd - target.trimStart;
+    if (dur < 1.2) return;
+    pushHistory();
+    const mid = Number((target.trimStart + dur / 2).toFixed(2));
+    const first: MediaClip = { ...target, trimEnd: mid };
+    const second: MediaClip = {
+      ...target,
+      id: `clip-split-${Date.now()}`,
+      name: `${target.name} (2)`,
+      trimStart: mid,
+    };
+    const copy = [...clips];
+    copy.splice(idx, 1, first, second);
+    setClips(copy);
+  }
+
+  function handleDeleteTarget(type: "clip" | "text" | "sticker" | "audio", id: string) {
+    pushHistory();
+    if (type === "clip") setClips((p) => p.filter((c) => c.id !== id));
+    if (type === "text") setTexts((p) => p.filter((t) => t.id !== id));
+    if (type === "sticker") setStickers((p) => p.filter((s) => s.id !== id));
+    if (type === "audio") setAudioTracks((p) => p.filter((a) => a.id !== id));
+    setSelectedTarget(null);
+  }
+
+  async function handleExport() {
+    setPlaying(false);
+    setIsExporting(true);
+    setExportProgress(0);
+    setStatusMsg("");
+    try {
+      await exportProjectVideo({
+        aspectRatio,
+        clips,
+        texts,
+        stickers,
+        audioTracks,
+        totalDuration,
+        onProgress: setExportProgress,
+      });
+      setStatusMsg("Video exported successfully!");
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : "Export failed.");
+    } finally {
+      setIsExporting(false);
     }
   }
 
-  function handleUpload(file?: File) {
-    if (!file) return;
-
-    if (!file.type.startsWith("video/")) {
-      alert("Please select a valid video file.");
-      return;
-    }
-
-    setVideoFile(file);
-  }
-
-function handleMultipleUpload(files: FileList | null) {
-  if (!files) return;
-
-  const selectedFiles = Array.from(files).filter(
-    (file) =>
-      file.type.startsWith("video/") ||
-      file.type.startsWith("image/")
-  );
-
-  if (selectedFiles.length === 0) {
-    alert("Please select video or image files.");
-    return;
-  }
-
-  setMediaFiles((previous) => {
-    const newFiles = selectedFiles.filter(
-      (file) =>
-        !previous.some(
-          (existing) =>
-            existing.name === file.name &&
-            existing.size === file.size &&
-            existing.lastModified === file.lastModified
-        )
-    );
-
-    return [...previous, ...newFiles];
-  });
-}
-
-function handleAudioUpload(files: FileList | null) {
-  if (!files) return;
-
-  const selectedFiles = Array.from(files).filter((file) =>
-    file.type.startsWith("audio/")
-  );
-
-  if (selectedFiles.length === 0) {
-    alert("Please select audio files.");
-    return;
-  }
-
-  setAudioFiles((previous) => {
-    const newFiles = selectedFiles.filter(
-      (file) =>
-        !previous.some(
-          (existing) =>
-            existing.name === file.name &&
-            existing.size === file.size &&
-            existing.lastModified === file.lastModified
-        )
-    );
-
-    return [...previous, ...newFiles];
-  });
-}
-
-function selectAudio(file: File) {
-  setAudioUrl(URL.createObjectURL(file));
-  setAudioPlaying(false);
-}
-
-function removeMedia(index: number) {
-  setMediaFiles((previous) =>
-    previous.filter((_, i) => i !== index)
-  );
-}
-
-function selectMedia(file: File) {
-  if (file.type.startsWith("video/")) {
-    setImageUrl("");
-    setVideoFile(file);
-  } else if (file.type.startsWith("image/")) {
-    setImageUrl(URL.createObjectURL(file));
-    setVideoFile(null);
-  }
-}
-
+  const selectedClip =
+    selectedTarget?.type === "clip"
+      ? clips.find((c) => c.id === selectedTarget.id) || activeClip
+      : activeClip;
+  const selectedText =
+    selectedTarget?.type === "text"
+      ? texts.find((t) => t.id === selectedTarget.id) || null
+      : null;
+  const selectedSticker =
+    selectedTarget?.type === "sticker"
+      ? stickers.find((s) => s.id === selectedTarget.id) || null
+      : null;
+  const selectedAudio =
+    selectedTarget?.type === "audio"
+      ? audioTracks.find((a) => a.id === selectedTarget.id) || null
+      : null;
 
   return (
     <main className="flex min-h-screen flex-col bg-[#090b12] text-white">
-      {/* Top Navigation */}
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#10131e] px-4 py-3">
+      {/* Top Bar */}
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#10131e] px-4 py-2.5">
         <div className="flex items-center gap-3">
-          <a
+          <Link
             href="/"
-            className="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-600 font-bold"
+            className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500 to-indigo-600 font-black"
           >
-            V
-          </a>
+            X
+          </Link>
           <div>
-            <h1 className="text-sm font-bold tracking-wide">VIDEO STUDIO</h1>
-            <p className="text-xs text-gray-500">Video Editor</p>
+            <h1 className="text-sm font-bold tracking-wide">EDIT-X STUDIO</h1>
+            <p className="text-xs text-gray-400">{projectName}</p>
           </div>
         </div>
 
         <div className="flex items-center gap-2">
-          <span className="hidden text-xs text-gray-500 sm:block">
-            {videoFile ? videoFile.name : "Untitled Project"}
-          </span>
           <button
-            onClick={() => (window.location.href = "/")}
-            className="rounded-lg border border-white/10 px-4 py-2 text-sm hover:bg-white/5"
+            onClick={handleUndo}
+            disabled={undoStack.length === 0}
+            title="Undo"
+            className="rounded-lg border border-white/10 bg-white/5 p-2 text-gray-300 hover:bg-white/10 disabled:opacity-30"
           >
-            Exit Editor
+            <Undo2 className="h-4 w-4" />
           </button>
+          <button
+            onClick={handleRedo}
+            disabled={redoStack.length === 0}
+            title="Redo"
+            className="rounded-lg border border-white/10 bg-white/5 p-2 text-gray-300 hover:bg-white/10 disabled:opacity-30"
+          >
+            <Redo2 className="h-4 w-4" />
+          </button>
+          <Link
+            href="/"
+            className="flex items-center gap-1.5 rounded-lg border border-white/10 px-3 py-2 text-xs font-medium hover:bg-white/5"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" /> Dashboard
+          </Link>
         </div>
       </header>
 
-      {/* Editor Workspace */}
-      <div className="grid flex-1 grid-cols-1 lg:grid-cols-[220px_minmax(0,1fr)_250px]">
-       
+      {/* Main 3-Column Editor */}
+      <div className="flex flex-1 flex-col lg:flex-row">
+        <LeftSidebar
+          activeTab={activeTab}
+          onTabChange={setActiveTab}
+          clips={clips}
+          activeClip={selectedClip}
+          onUploadMedia={handleUploadMedia}
+          onAddColorSlide={handleAddColorSlide}
+          onApplyTemplate={handleApplyTemplate}
+          onAddText={handleAddText}
+          onAddSticker={handleAddSticker}
+          onUpdateClip={(id, patch) =>
+            setClips((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)))
+          }
+          onUploadAudio={handleUploadAudio}
+          onAddAudioFromBlob={handleAddAudioFromBlob}
+        />
 
-{/* Left Toolbar */}
-<aside className="border-b border-white/10 bg-[#10131e] p-3 lg:border-b-0 lg:border-r">
-  <div className="grid grid-cols-3 gap-2 lg:grid-cols-1">
-    {[
-      { name: "Media", icon: "▣" },
-      { name: "Audio", icon: "♫" },
-      { name: "Text", icon: "T" },
-      { name: "Effects", icon: "✧" },
-      { name: "Transitions", icon: "◈" },
-      { name: "Stickers", icon: "☆" },
-    ].map((item) => (
-      <button
-        key={item.name}
-        onClick={() => setActivePanel(item.name)}
-        className={`flex items-center gap-3 rounded-xl px-3 py-3 text-left text-sm transition ${
-          activePanel === item.name
-            ? "bg-violet-600/20 text-violet-300"
-            : "text-gray-400 hover:bg-white/5 hover:text-white"
-        }`}
-      >
-        <span className="text-xl">{item.icon}</span>
-        {item.name}
-      </button>
-    ))}
-  </div>
-
-  <div className="mt-5 hidden lg:block">
-    <div className="mb-3 text-sm font-semibold">{activePanel}</div>
-
-    {activePanel === "Media" ? (
-      <>
-        <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-violet-400/40 bg-violet-500/5 p-5 text-center transition hover:bg-violet-500/10">
-          <span className="mb-2 text-3xl text-violet-300">↑</span>
-          <span className="text-sm font-medium">Import Media</span>
-          <span className="mt-1 text-xs text-gray-500">
-            Select videos and images from your device
-          </span>
-          <input
-            type="file"
-            accept="video/*,image/*"
-            multiple
-            className="hidden"
-            onChange={(event) => {
-              handleMultipleUpload(event.target.files);
-              event.target.value = "";
-            }}
-          />
-        </label>
-
-        <div className="mt-5 space-y-2">
-          <div className="flex items-center justify-between">
-            <h4 className="text-xs font-semibold text-gray-400">
-              Imported Media
-            </h4>
-            <span className="text-xs text-gray-500">
-              {mediaFiles.length} files
-            </span>
-          </div>
-
-          {mediaFiles.map((file, index) => (
-            <div
-              key={`${file.name}-${file.lastModified}-${index}`}
-              className="flex items-center gap-2 rounded-lg border border-white/10 bg-white/[0.03] p-2"
-            >
-              <button
-                onClick={() => selectMedia(file)}
-                className="min-w-0 flex-1 text-left"
-              >
-                <div className="truncate text-xs font-medium">{file.name}</div>
-                <div className="mt-1 text-[10px] text-gray-500">
-                  {file.type.startsWith("video/") ? "Video" : "Image"}
-                  {" · "}
-                  {(file.size / (1024 * 1024)).toFixed(1)} MB
-                </div>
-              </button>
-              <button
-                onClick={() => removeMedia(index)}
-                className="rounded-md px-2 py-1 text-xs text-red-400 hover:bg-red-500/10"
-                aria-label={`Remove ${file.name}`}
-              >
-                ✕
-              </button>
-            </div>
-          ))}
-
-          {mediaFiles.length === 0 && (
-            <p className="text-xs text-gray-600">No media imported yet.</p>
-          )}
-        </div>
-      </>
-
-) : activePanel === "Audio" ? (
-  <div className="space-y-4 rounded-xl border border-white/10 bg-white/[0.03] p-3">
-    <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-emerald-400/40 bg-emerald-500/5 p-5 text-center hover:bg-emerald-500/10">
-      <span className="mb-2 text-3xl text-emerald-300">♫</span>
-      <span className="text-sm font-medium">Import Audio</span>
-      <span className="mt-1 text-xs text-gray-500">
-        Select MP3, WAV or other audio files
-      </span>
-      <input
-        type="file"
-        accept="audio/*"
-        multiple
-        className="hidden"
-        onChange={(event) => {
-          handleAudioUpload(event.target.files);
-          event.target.value = "";
-        }}
-      />
-    </label>
-
-    <div className="space-y-2">
-      <div className="flex justify-between">
-        <h4 className="text-xs font-semibold text-gray-400">
-          Imported Audio
-        </h4>
-        <span className="text-xs text-gray-500">
-          {audioFiles.length} files
-        </span>
-      </div>
-
-      {audioFiles.map((file, index) => (
-        <button
-          key={`${file.name}-${index}`}
-          onClick={() => selectAudio(file)}
-          className="w-full truncate rounded-lg border border-emerald-400/20 bg-emerald-500/5 p-3 text-left text-xs text-emerald-200 hover:bg-emerald-500/10"
-        >
-          ♫ {file.name}
-        </button>
-      ))}
-
-      {audioFiles.length === 0 && (
-        <p className="text-xs text-gray-600">
-          No audio imported yet.
-        </p>
-      )}
-    </div>
-  </div>
-
-    ) : activePanel === "Effects" ? (
-  <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-3">
-    <p className="text-xs text-gray-400">Choose Video Effect</p>
-
-    {[
-      { name: "None", value: "none" },
-      { name: "Warm", value: "warm" },
-      { name: "Vintage", value: "vintage" },
-      { name: "Black & White", value: "grayscale" },
-      { name: "Bright", value: "bright" },
-      { name: "Cool", value: "cool" },
-    ].map((effect) => (
-      <button
-        key={effect.value}
-        onClick={() => setSelectedEffect(effect.value)}
-        className={`w-full rounded-lg border p-3 text-left text-sm ${
-          selectedEffect === effect.value
-            ? "border-violet-400 bg-violet-500/20 text-violet-200"
-            : "border-white/10 bg-white/[0.03] text-gray-300 hover:bg-white/10"
-        }`}
-      >
-        {effect.name}
-        {selectedEffect === effect.value && " ✓"}
-      </button>
-    ))}
-  </div>
-) : activePanel === "Transitions" ? (
-  <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-3">
-    <p className="text-xs text-gray-400">Choose Transition</p>
-
-    {[
-      { name: "None", value: "none" },
-      { name: "Fade In", value: "fade" },
-      { name: "Zoom In", value: "zoom" },
-      { name: "Slide Left", value: "slide" },
-    ].map((transition) => (
-      <button
-        key={transition.value}
-        onClick={() => setSelectedTransition(transition.value)}
-        className={`w-full rounded-lg border p-3 text-left text-sm transition ${
-  selectedTransition === transition.value
-    ? "border-violet-400 bg-violet-500/20 text-white"
-    : "border-white/10 bg-white/[0.03] text-gray-300 hover:bg-white/10"
-}`}
-      >
-        {transition.name}
-      </button>
-    ))}
-  </div>
-) : activePanel === "Stickers" ? (
-  <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-3">
-    <p className="text-xs text-gray-400">Choose a Sticker</p>
-
-    <div className="grid grid-cols-4 gap-2">
-      {["⭐", "🔥", "❤️", "⚡", "🎮", "🚀", "👑", "💎", "🎯", "✨", "🏆", "🌈"].map(
-        (sticker) => (
-          <button
-            key={sticker}
-            onClick={() => setSelectedSticker(sticker)}
-            className={`rounded-lg border p-3 text-2xl ${
-              selectedSticker === sticker
-                ? "border-violet-400 bg-violet-500/20"
-                : "border-white/10 bg-white/[0.03] hover:bg-white/10"
-            }`}
-          >
-            {sticker}
-          </button>
-        )
-      )}
-    </div>
-
-    <button
-      onClick={() => setSelectedSticker("")}
-      className="w-full rounded-lg border border-white/10 py-2 text-xs text-gray-300 hover:bg-white/10"
-    >
-      Remove Sticker
-    </button>
-  </div>
-  ) : activePanel === "Text" ? (
-      <div className="space-y-4 rounded-xl border border-white/10 bg-white/[0.03] p-3">
-        <div>
-          <label className="mb-2 block text-xs text-gray-400">
-            Text Content
-          </label>
-          <textarea
-            value={overlayText}
-            onChange={(event) => setOverlayText(event.target.value)}
-            placeholder="Enter your text..."
-            rows={3}
-            className="w-full rounded-lg border border-white/10 bg-[#191d2b] p-3 text-sm outline-none"
-          />
-        </div>
-
-        <div>
-          <label className="mb-2 block text-xs text-gray-400">
-            Text Color
-          </label>
-          <input
-            type="color"
-            value={textColor}
-            onChange={(event) => setTextColor(event.target.value)}
-            className="h-10 w-full cursor-pointer rounded-lg bg-transparent"
-          />
-        </div>
-
-        <div>
-          <label className="mb-2 block text-xs text-gray-400">
-            Text Size: {textSize}px
-          </label>
-          <input
-            type="range"
-            min="12"
-            max="72"
-            value={textSize}
-            onChange={(event) => setTextSize(Number(event.target.value))}
-            className="w-full accent-violet-500"
-          />
-        </div>
-
-        <button
-          onClick={() => {
-            if (!overlayText.trim()) {
-              alert("Please enter some text first.");
-              return;
+        {/* Center Stage + Playback + Timeline */}
+        <section className="flex min-w-0 flex-1 flex-col">
+          <PreviewStage
+            aspectRatio={aspectRatio}
+            activeClip={activeClip}
+            clipLocalTime={clipLocalTime}
+            currentTime={currentTime}
+            playing={playing}
+            texts={texts}
+            stickers={stickers}
+            selectedTarget={selectedTarget}
+            onSelectTarget={setSelectedTarget}
+            onUpdateText={(id, patch) =>
+              setTexts((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)))
             }
-            setActivePanel("Media");
-          }}
-          className="w-full rounded-lg bg-violet-600 py-3 text-sm font-semibold hover:bg-violet-500"
-        >
-          Add Text
-        </button>
-      </div>
-    ) : (
-      <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4 text-center">
-        <div className="text-2xl text-violet-300">✧</div>
-        <p className="mt-2 text-sm">{activePanel}</p>
-        <p className="mt-2 text-xs leading-5 text-gray-500">
-          This feature will be available in a future update.
-        </p>
-      </div>
-    )}
-  </div>
-</aside>
-
-
-        {/* Center Preview and Timeline */}
-        <section className="flex min-w-0 flex-col bg-[#090b12]">
-          {/* Preview Header */}
-          <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
-            <span className="text-sm font-semibold">Preview</span>
-
-            <select
-              value={aspectRatio}
-              onChange={(event) => setAspectRatio(event.target.value)}
-              className="rounded-lg border border-white/10 bg-[#171b29] px-3 py-2 text-xs outline-none"
-            >
-              <option value="16:9">16:9 Landscape</option>
-              <option value="9:16">9:16 Portrait</option>
-              <option value="1:1">1:1 Square</option>
-            </select>
-          </div>
-<canvas
-  ref={canvasRef}
-  className="hidden"
-/>
-          {/* Video Stage */}
-          <div className="flex min-h-[320px] flex-1 items-center justify-center p-4 sm:p-8">
-            <div
-              className="relative flex max-h-[480px] w-full items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-black"
-              style={{
-                aspectRatio: aspectRatio.replace(":", "/"),
-                maxWidth: aspectRatio === "9:16" ? "280px" : "850px",
-              }}
-            >
-              {imageUrl ? (
-  <img
-  src={imageUrl}
-  alt="Selected media preview"
-  className="h-full w-full object-contain"
-  style={{
-    filter:
-      selectedEffect === "warm"
-        ? "sepia(0.35) saturate(1.4)"
-        : selectedEffect === "vintage"
-        ? "sepia(0.6) contrast(1.15)"
-        : selectedEffect === "grayscale"
-        ? "grayscale(1)"
-        : selectedEffect === "bright"
-        ? "brightness(1.3) contrast(1.05)"
-        : selectedEffect === "cool"
-        ? "saturate(0.9) hue-rotate(15deg)"
-        : "none",
-  }}
-/>
-               
-              ) : videoUrl ? (
-  <video
-    ref={videoRef}
-    src={videoUrl}
-    className="h-full w-full object-contain"
-    style={{
-      filter:
-        selectedEffect === "warm"
-          ? "sepia(0.35) saturate(1.4)"
-          : selectedEffect === "vintage"
-          ? "sepia(0.6) contrast(1.15)"
-          : selectedEffect === "grayscale"
-          ? "grayscale(1)"
-          : selectedEffect === "bright"
-          ? "brightness(1.3) contrast(1.05)"
-          : selectedEffect === "cool"
-          ? "saturate(0.9) hue-rotate(15deg)"
-          : "none",
-      opacity:
-        selectedTransition === "fade" && currentTime < 2
-          ? currentTime / 2
-          : 1,
-      transform:
-        selectedTransition === "zoom" && currentTime < 2
-          ? `scale(${1 + (1 - currentTime / 2) * 0.3})`
-          : selectedTransition === "slide" && currentTime < 2
-          ? `translateX(${(currentTime / 2 - 1) * 100}%)`
-          : "none",
-    }}
-    playsInline
-    onLoadedMetadata={(event) =>
-      setDuration(event.currentTarget.duration)
-    }
-    onTimeUpdate={(event) =>
-      setCurrentTime(event.currentTarget.currentTime)
-    }
-    onPlay={() => setPlaying(true)}
-    onPause={() => setPlaying(false)}
-    onEnded={() => setPlaying(false)}
-  />
-) : (
-                <label className="flex h-full w-full cursor-pointer flex-col items-center justify-center p-6 text-center">
-                  <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-violet-500/15 text-3xl text-violet-300">
-                    ↑
-                  </div>
-                  <h2 className="text-lg font-semibold">
-                    Import Your Video
-                  </h2>
-                  <p className="mt-2 max-w-xs text-sm text-gray-500">
-                    Upload a video from your computer or mobile device to
-                    start editing.
-                  </p>
-                  <span className="mt-5 rounded-xl bg-violet-600 px-5 py-3 text-sm font-semibold">
-                    Choose Video
-                  </span>
-                  <input
-                    type="file"
-                    accept="video/*"
-                    className="hidden"
-                    onChange={(event) =>
-                      handleUpload(event.target.files?.[0])
-                    }
-                  />
-                </label>
-
-
-
-              )}
-
-{overlayText.trim() && (
-  <div
-    className="pointer-events-none absolute left-1/2 top-1/2 z-10 w-[90%] -translate-x-1/2 -translate-y-1/2 text-center font-bold"
-    style={{
-      color: textColor,
-      fontSize: `${textSize}px`,
-      textShadow: "2px 2px 6px rgba(0,0,0,0.8)",
-      overflowWrap: "anywhere",
-    }}
-  >
-    {overlayText}
-  </div>
-)}
-{selectedSticker && (
-  <div
-    className="pointer-events-none absolute left-1/2 top-[25%] z-20 -translate-x-1/2 text-6xl"
-    style={{
-      filter: "drop-shadow(2px 2px 5px rgba(0,0,0,0.7))",
-    }}
-  >
-    {selectedSticker}
-  </div>
-)}
-
-
-            </div>
-          </div>
+            onUpdateSticker={(id, patch) =>
+              setStickers((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)))
+            }
+            onQuickUpload={handleUploadMedia}
+            videoRef={videoRef}
+          />
 
           {/* Playback Controls */}
-
-{audioUrl && (
-  <div className="border-t border-white/10 bg-[#10131e] p-4">
-    <div className="mb-2 flex items-center justify-between">
-      <span className="text-xs font-semibold text-emerald-300">
-        Audio Preview
-      </span>
-      <button
-        onClick={() => {
-          if (audioRef.current) {
-            if (audioPlaying) {
-              audioRef.current.pause();
-            } else {
-              audioRef.current.play();
-            }
-          }
-        }}
-        className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold"
-      >
-        {audioPlaying ? "Pause Audio" : "Play Audio"}
-      </button>
-    </div>
-
-    <audio
-      ref={audioRef}
-      src={audioUrl}
-      controls
-      className="w-full"
-      onPlay={() => setAudioPlaying(true)}
-      onPause={() => setAudioPlaying(false)}
-      onEnded={() => setAudioPlaying(false)}
-    />
-  </div>
-)}
-
-          <div className="border-t border-white/10 bg-[#10131e] p-4">
-            <div className="mb-3 flex items-center justify-center gap-5">
-              <span className="font-mono text-xs text-gray-400">
-                {formatTime(currentTime)}
-              </span>
-
+          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/10 bg-[#10131e] px-4 py-2.5">
+            <div className="flex items-center gap-2">
               <button
-                onClick={togglePlayback}
-                disabled={!videoUrl}
-                className="flex h-11 w-11 items-center justify-center rounded-full bg-violet-600 text-lg transition hover:bg-violet-500 disabled:opacity-30"
-                aria-label={playing ? "Pause video" : "Play video"}
+                onClick={() => {
+                  setPlaying(false);
+                  setCurrentTime(0);
+                }}
+                disabled={totalDuration === 0}
+                className="rounded-lg border border-white/10 p-2 text-gray-300 hover:bg-white/10 disabled:opacity-30"
+                title="Back to start"
               >
-                {playing ? "Ⅱ" : "▶"}
+                <SkipBack className="h-4 w-4" />
               </button>
-
-              <span className="font-mono text-xs text-gray-400">
-                {formatTime(duration)}
+              <button
+                onClick={() => setPlaying((p) => !p)}
+                disabled={totalDuration === 0}
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-violet-600 text-white hover:bg-violet-500 disabled:opacity-30"
+                title="Play / Pause (Space)"
+              >
+                {playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4 fill-white" />}
+              </button>
+              <span className="ml-2 font-mono text-xs text-gray-400">
+                {formatTime(currentTime)} / {formatTime(totalDuration)}
               </span>
             </div>
 
-            <input
-              type="range"
-              min="0"
-              max={duration || 0}
-              step="0.1"
-              value={currentTime}
-              disabled={!videoUrl || duration === 0}
-              onChange={(event) => handleSeek(event.target.value)}
-              className="w-full cursor-pointer accent-violet-500 disabled:opacity-30"
-              aria-label="Video playback position"
-            />
+            {statusMsg && (
+              <span className="text-xs font-medium text-violet-300">{statusMsg}</span>
+            )}
           </div>
 
-          
-{/* Timeline */}
-<div className="border-t border-white/10 bg-[#10131e] p-4">
-  <div className="mb-4 flex items-center justify-between">
-    <h3 className="text-sm font-semibold">Timeline</h3>
-    <span className="text-xs text-gray-500">
-      {mediaFiles.length} Media Files
-    </span>
-  </div>
-
-  <div className="space-y-3 overflow-x-auto rounded-xl border border-white/10 bg-[#090c14] p-3">
-    {/* Time Ruler */}
-    <div className="flex min-w-[500px] justify-between font-mono text-[10px] text-gray-500">
-      <span>00:00</span>
-      <span>00:05</span>
-      <span>00:10</span>
-      <span>00:15</span>
-      <span>{formatTime(duration)}</span>
-    </div>
-
-    {/* Video Track */}
-    <div className="min-w-[500px]">
-      <p className="mb-2 text-xs text-violet-300">Video Track</p>
-      <div className="flex min-h-14 items-center gap-2 rounded-lg border border-white/10 bg-[#181d2a] p-2">
-        {mediaFiles.filter((file) => file.type.startsWith("video/")).length === 0 ? (
-          <span className="text-xs text-gray-600">No video clips</span>
-        ) : (
-          mediaFiles
-            .filter((file) => file.type.startsWith("video/"))
-            .map((file, index) => (
-              <button
-                key={`${file.name}-${index}`}
-                onClick={() => selectMedia(file)}
-                className="max-w-40 truncate rounded-md border border-violet-400/40 bg-violet-600/20 px-3 py-3 text-xs text-violet-200"
-                title={file.name}
-              >
-                {file.name}
-              </button>
-            ))
-        )}
-      </div>
-    </div>
-
-    {/* Image Track */}
-    <div className="min-w-[500px]">
-      <p className="mb-2 text-xs text-sky-300">Image Track</p>
-      <div className="flex min-h-14 items-center gap-2 rounded-lg border border-white/10 bg-[#181d2a] p-2">
-        {mediaFiles.filter((file) => file.type.startsWith("image/")).length === 0 ? (
-          <span className="text-xs text-gray-600">No image clips</span>
-        ) : (
-          mediaFiles
-            .filter((file) => file.type.startsWith("image/"))
-            .map((file, index) => (
-              <div
-                key={`${file.name}-${index}`}
-                className="max-w-40 truncate rounded-md border border-sky-400/40 bg-sky-600/20 px-3 py-3 text-xs text-sky-200"
-                title={file.name}
-              >
-                {file.name}
-              </div>
-            ))
-        )}
-      </div>
-    </div>
-
-    {/* Audio Track */}
-    <div className="min-w-[500px]">
-      <p className="mb-2 text-xs text-emerald-300">Audio Track</p>
-      
-<div className="flex min-h-14 items-center gap-2 overflow-x-auto rounded-lg border border-white/10 bg-[#181d2a] p-2">
-  {audioFiles.length === 0 ? (
-    <span className="text-xs text-gray-600">
-      No audio clips
-    </span>
-  ) : (
-    audioFiles.map((file, index) => (
-      <button
-        key={`${file.name}-${index}`}
-        onClick={() => selectAudio(file)}
-        className="max-w-40 truncate rounded-md border border-emerald-400/40 bg-emerald-600/20 px-3 py-3 text-xs text-emerald-200"
-        title={file.name}
-      >
-        ♫ {file.name}
-      </button>
-    ))
-  )}
-</div>
-
-    </div>
-  </div>
-</div>
-
+          <Timeline
+            clips={clips}
+            texts={texts}
+            stickers={stickers}
+            audioTracks={audioTracks}
+            currentTime={currentTime}
+            totalDuration={totalDuration}
+            selectedTarget={selectedTarget}
+            onSelectTarget={setSelectedTarget}
+            onSeek={(t) => {
+              setPlaying(false);
+              setCurrentTime(t);
+            }}
+            onMoveClip={handleMoveClip}
+            onSplitClip={handleSplitClip}
+            onDeleteTarget={handleDeleteTarget}
+            onToggleAudioMute={(id) =>
+              setAudioTracks((prev) =>
+                prev.map((a) => (a.id === id ? { ...a, muted: !a.muted } : a))
+              )
+            }
+          />
         </section>
 
-        {/* Right Properties Panel */}
-        <aside className="border-t border-white/10 bg-[#10131e] p-4 lg:border-l lg:border-t-0">
-          <h3 className="mb-5 text-sm font-semibold">Project Settings</h3>
-
-          <div className="space-y-5">
-            <div>
-              <label className="mb-2 block text-xs text-gray-400">
-                Canvas Ratio
-              </label>
-              <select
-                value={aspectRatio}
-                onChange={(event) => setAspectRatio(event.target.value)}
-                className="w-full rounded-lg border border-white/10 bg-[#191d2b] p-3 text-sm outline-none"
-              >
-                <option value="16:9">16:9 Landscape</option>
-                <option value="9:16">9:16 Portrait</option>
-                <option value="1:1">1:1 Square</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="mb-2 block text-xs text-gray-400">
-                Video Information
-              </label>
-              <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-3">
-                <div className="flex justify-between gap-2 text-xs">
-                  <span className="text-gray-500">File</span>
-                  <span className="max-w-32 truncate text-right">
-                    {videoFile?.name || "No video"}
-                  </span>
-                </div>
-
-                <div className="flex justify-between text-xs">
-                  <span className="text-gray-500">Duration</span>
-                  <span>{formatTime(duration)}</span>
-                </div>
-
-                <div className="flex justify-between text-xs">
-                  <span className="text-gray-500">File Size</span>
-                  <span>
-                    {videoFile
-                      ? `${(videoFile.size / (1024 * 1024)).toFixed(1)} MB`
-                      : "—"}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div className="rounded-xl border border-violet-400/20 bg-violet-500/5 p-4">
-              <h4 className="text-sm font-semibold text-violet-200">
-                Editor Tools
-              </h4>
-              <p className="mt-2 text-xs leading-5 text-gray-400">
-                Timeline editing, text, audio, effects and export tools are
-                being developed step by step.
-              </p>
-            </div>
-
-            
-            <button
-  onClick={exportVideo}
-  disabled={isExporting || !videoFile}
-  className="w-full rounded-xl bg-violet-600 py-3 text-sm font-semibold text-white transition hover:bg-violet-500 disabled:cursor-not-allowed disabled:bg-violet-600/40 disabled:text-white/50"
->
-  {isExporting
-    ? `Exporting... ${exportProgress}%`
-    : "Export Video"}
-</button>
-
-{isExporting && (
-  <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-white/10">
-    <div
-      className="h-full rounded-full bg-violet-500 transition-all"
-      style={{ width: `${exportProgress}%` }}
-    />
-  </div>
-)}
-          </div>
-        </aside>
+        <RightInspector
+          aspectRatio={aspectRatio}
+          onAspectRatioChange={setAspectRatio}
+          totalDuration={totalDuration}
+          selectedTarget={selectedTarget}
+          selectedClip={selectedClip}
+          selectedText={selectedText}
+          selectedSticker={selectedSticker}
+          selectedAudio={selectedAudio}
+          onUpdateClip={(id, patch) =>
+            setClips((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)))
+          }
+          onUpdateText={(id, patch) =>
+            setTexts((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)))
+          }
+          onUpdateSticker={(id, patch) =>
+            setStickers((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)))
+          }
+          onUpdateAudio={(id, patch) =>
+            setAudioTracks((prev) => prev.map((a) => (a.id === id ? { ...a, ...patch } : a)))
+          }
+          onDeleteTarget={handleDeleteTarget}
+          onExport={handleExport}
+          isExporting={isExporting}
+          exportProgress={exportProgress}
+          canExport={clips.length > 0}
+        />
       </div>
     </main>
+  );
+}
+
+export default function EditorPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex min-h-screen items-center justify-center bg-[#090b12] text-sm text-gray-400">
+          Loading Edit-X Studio...
+        </div>
+      }
+    >
+      <EditorWorkspace />
+    </Suspense>
   );
 }
