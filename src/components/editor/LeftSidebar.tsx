@@ -18,7 +18,7 @@ import {
   TransitionType,
 } from "@/types/editor";
 import { BUILTIN_SOUNDS, BuiltinSoundId, generateBuiltinSound } from "@/utils/audioSynth";
-import { AiCommandAction, AiGeneratedProject } from "@/utils/aiEngine";
+import { AiEditPlan, TimelineSummary } from "@/utils/aiEngine";
 import { AspectRatio } from "@/types/editor";
 import AiCopilotPanel from "./AiCopilotPanel";
 import {
@@ -51,13 +51,13 @@ interface LeftSidebarProps {
   activeTab: EditorTab;
   onTabChange: (tab: EditorTab) => void;
   aspectRatio: AspectRatio;
+  timelineSummary: TimelineSummary;
   clips: MediaClip[];
   activeClip: MediaClip | null;
   onUploadMedia: (files: FileList | null) => void;
   onAddColorSlide: () => void;
   onApplyTemplate: (template: EditorTemplate) => void;
-  onApplyAiProject: (proj: AiGeneratedProject) => void;
-  onExecuteAiCommand: (action: AiCommandAction) => void;
+  onApplyAiPlan: (plan: AiEditPlan) => void;
   onGenerateCaptions: (script: string) => void;
   onAddText: (text: string, fontFamily: "sans" | "serif" | "mono" | "impact", color: string, bgColor: string, anim: LayerAnimation) => void;
   onAddSticker: (content: string, kind: "emoji" | "badge", bgColor?: string, textColor?: string) => void;
@@ -81,13 +81,13 @@ export default function LeftSidebar({
   activeTab,
   onTabChange,
   aspectRatio,
+  timelineSummary,
   clips,
   activeClip,
   onUploadMedia,
   onAddColorSlide,
   onApplyTemplate,
-  onApplyAiProject,
-  onExecuteAiCommand,
+  onApplyAiPlan,
   onGenerateCaptions,
   onAddText,
   onAddSticker,
@@ -186,8 +186,8 @@ export default function LeftSidebar({
         {activeTab === "AI Studio" && (
           <AiCopilotPanel
             aspectRatio={aspectRatio}
-            onApplyAiProject={onApplyAiProject}
-            onExecuteAiCommand={onExecuteAiCommand}
+            timelineSummary={timelineSummary}
+            onApplyAiPlan={onApplyAiPlan}
             onGenerateCaptions={onGenerateCaptions}
           />
         )}
@@ -484,6 +484,7 @@ export default function LeftSidebar({
                       { key: "brightness", label: "Brightness", min: 50, max: 150 },
                       { key: "contrast", label: "Contrast", min: 50, max: 150 },
                       { key: "saturation", label: "Saturation", min: 0, max: 200 },
+                      { key: "hue", label: "Hue Rotate", min: -180, max: 180 },
                       { key: "blur", label: "Blur", min: 0, max: 10 },
                       { key: "vignette", label: "Vignette", min: 0, max: 100 },
                     ] as { key: keyof ColorAdjustments; label: string; min: number; max: number }[]

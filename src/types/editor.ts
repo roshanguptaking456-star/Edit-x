@@ -1,5 +1,8 @@
 export type AspectRatio = "16:9" | "9:16" | "1:1" | "4:5";
 
+export type ExportResolution = "720p" | "1080p";
+export type ExportFps = 24 | 30 | 60;
+
 export type FilterPreset =
   | "none"
   | "warm"
@@ -37,6 +40,16 @@ export interface ColorAdjustments {
   saturation: number; // 0 - 200 (100 default)
   blur: number; // 0 - 10 (0 default)
   vignette: number; // 0 - 100 (0 default)
+  hue?: number; // -180 to 180 (0 default)
+}
+
+export interface ClipTransform {
+  scale: number; // 0.5 - 2.5 (1 default)
+  rotation: number; // -180 to 180 (0 default)
+  flipX: boolean;
+  flipY: boolean;
+  opacity: number; // 0 - 1 (1 default)
+  fitMode: "contain" | "cover";
 }
 
 export interface MediaClip {
@@ -54,6 +67,7 @@ export interface MediaClip {
   filter: FilterPreset;
   adjustments: ColorAdjustments;
   transition: TransitionType;
+  transform?: ClipTransform;
 }
 
 export interface TextLayer {
@@ -66,6 +80,10 @@ export interface TextLayer {
   bgColor: string;
   fontFamily: "sans" | "serif" | "mono" | "impact";
   bold: boolean;
+  italic?: boolean;
+  align?: "left" | "center" | "right";
+  strokeColor?: string;
+  strokeWidth?: number; // 0 - 6
   animation: LayerAnimation;
   startTime: number;
   endTime: number;
@@ -81,6 +99,7 @@ export interface StickerLayer {
   y: number; // 0 - 100 percentage
   size: number;
   rotation: number;
+  flipX?: boolean;
   opacity: number;
   bgColor?: string;
   textColor?: string;
@@ -98,6 +117,9 @@ export interface AudioTrackItem {
   muted: boolean;
   startTime: number;
   duration: number;
+  fadeIn?: boolean;
+  fadeOut?: boolean;
+  speed?: number; // 0.5 - 2
 }
 
 export interface ProjectItem {
@@ -128,4 +150,20 @@ export interface BrandKit {
   primaryColor: string;
   accentColor: string;
   watermarkText: string;
+}
+
+export type AiProviderId =
+  | "openai"
+  | "anthropic"
+  | "gemini"
+  | "xai"
+  | "openrouter"
+  | "groq"
+  | "custom";
+
+export interface AiConnectionConfig {
+  provider: AiProviderId;
+  apiKey: string;
+  model: string;
+  baseUrl?: string;
 }

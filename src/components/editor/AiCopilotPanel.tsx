@@ -1,76 +1,140 @@
 "use client";
 
 import { useState } from "react";
-import { AspectRatio } from "@/types/editor";
+import { AiConnectionConfig, AiProviderId, AspectRatio } from "@/types/editor";
 import {
-  AiCommandAction,
-  AiGeneratedProject,
-  generateVideoWithAI,
-  parseAiEditCommand,
+  AI_PROVIDERS,
+  AiEditPlan,
+  buildBridgePrompt,
+  callConnectedAI,
+  extractJsonEditPlan,
+  TimelineSummary,
 } from "@/utils/aiEngine";
-import { Bot, Captions, KeyRound, Send, Sparkles, Wand2 } from "lucide-react";
+import {
+  Bot,
+  Captions,
+  Check,
+  Copy,
+  Link2,
+  PlugZap,
+  Send,
+  Sparkles,
+  Unplug,
+} from "lucide-react";
+
+const STORAGE_AI_KEY = "editx_ai_connection_v1";
 
 interface AiCopilotPanelProps {
   aspectRatio: AspectRatio;
-  onApplyAiProject: (proj: AiGeneratedProject) => void;
-  onExecuteAiCommand: (action: AiCommandAction) => void;
+  timelineSummary: TimelineSummary;
+  onApplyAiPlan: (plan: AiEditPlan) => void;
   onGenerateCaptions: (script: string) => void;
 }
 
+function loadSavedAiConfig(): AiConnectionConfig {
+  if (typeof window === "undefined") {
+    return { provider: "openai", apiKey: "", model: "gpt-4o-mini" };
+  }
+  try {
+    const raw = localStorage.getItem(STORAGE_AI_KEY);
+    if (raw) return JSON.parse(raw) as AiConnectionConfig;
+  } catch {
+    // ignore
+  }
+  return { provider: "openai", apiKey: "", model: "gpt-4o-mini" };
+}
+
 export default function AiCopilotPanel({
-  aspectRatio,
-  onApplyAiProject,
-  onExecuteAiCommand,
+  timelineSummary,
+  onApplyAiPlan,
   onGenerateCaptions,
 }: AiCopilotPanelProps) {
-  const [mode, setMode] = useState<"generate" | "copilot" | "captions">("generate");
+  const [mode, setMode] = useState<"connect" | "bridge" | "captions">("connect");
+  const [config, setConfig] = useState<AiConnectionConfig>(loadSavedAiConfig);
+  const [savedNotice, setSavedNotice] = useState("");
 
-  // Prompt-to-Video state
+  // Connected AI chat state
   const [prompt, setPrompt] = useState("");
-  const [tone, setTone] = useState<"energetic" | "cinematic" | "promo" | "educational">("energetic");
-  const [genRatio, setGenRatio] = useState<AspectRatio>(aspectRatio);
-  const [generating, setGenerating] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState("");
+  const [chatLog, setChatLog] = useState<{ role: "user" | "ai"; text: string }[]>([]);
 
-  // Optional free Gemini key (stored locally)
-  const [showKeyBox, setShowKeyBox] = useState(false);
-  const [geminiKey, setGeminiKey] = useState(() =>
-    typeof window !== "undefined" ? localStorage.getItem("editx_gemini_key") || "" : ""
-  );
-
-  // Chat-to-Edit Copilot state
-  const [cmdInput, setCmdInput] = useState("");
-  const [chatLog, setChatLog] = useState<{ role: "user" | "ai"; text: string }[]>([
-    {
-      role: "ai",
-      text: 'Namaste! Main aapka free AI Editor hoon. Command likhein jaise: "9:16 kar do", "cyberpunk filter", "add text Hello", ya "add fire sticker".',
-    },
-  ]);
+  // Zero-Key Bridge state (ChatGPT web, Claude web, Antigravity, Grok web)
+  const [bridgeRequest, setBridgeRequest] = useState("");
+  const [bridgeJsonInput, setBridgeJsonInput] = useState("");
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
 
   // Auto-Captions state
   const [captionScript, setCaptionScript] = useState("");
 
-  async function handleGenerateVideo() {
-    if (!prompt.trim()) return;
-    setGenerating(true);
+  const isConnected = Boolean(config.apiKey.trim());
+  const providerMeta = AI_PROVIDERS.find((p) => p.id === config.provider) || AI_PROVIDERS[0];
+
+  function saveConfig(next: AiConnectionConfig) {
+    setConfig(next);
     try {
-      const result = await generateVideoWithAI(prompt, genRatio, tone, geminiKey);
-      onApplyAiProject(result);
+      localStorage.setItem(STORAGE_AI_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+    setSavedNotice(next.apiKey.trim() ? "AI Connected!" : "AI Disconnected");
+    setTimeout(() => setSavedNotice(""), 2000);
+  }
+
+  function handleProviderChange(provider: AiProviderId) {
+    const meta = AI_PROVIDERS.find((p) => p.id === provider) || AI_PROVIDERS[0];
+    setConfig((prev) => ({
+      ...prev,
+      provider,
+      model: meta.defaultModel,
+      baseUrl: meta.defaultBaseUrl || "",
+    }));
+  }
+
+  async function handleRunConnectedAI() {
+    const text = prompt.trim();
+    if (!text) return;
+    setErrorMsg("");
+    setLoading(true);
+    try {
+      const plan = await callConnectedAI(config, text, timelineSummary);
+      onApplyAiPlan(plan);
+      setChatLog((prev) => [
+        ...prev,
+        { role: "user", text },
+        { role: "ai", text: plan.reply || "Edits applied to your timeline!" },
+      ]);
+      setPrompt("");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "AI call failed.");
     } finally {
-      setGenerating(false);
+      setLoading(false);
     }
   }
 
-  function handleSendCommand() {
-    const text = cmdInput.trim();
-    if (!text) return;
-    const action = parseAiEditCommand(text);
-    onExecuteAiCommand(action);
-    setChatLog((prev) => [
-      ...prev,
-      { role: "user", text },
-      { role: "ai", text: action.reply },
-    ]);
-    setCmdInput("");
+  async function handleCopyBridgePrompt() {
+    const req = bridgeRequest.trim() || "Create a 3-scene viral 9:16 reel with animated titles and emojis";
+    const fullPrompt = buildBridgePrompt(req, timelineSummary);
+    try {
+      await navigator.clipboard.writeText(fullPrompt);
+      setCopiedPrompt(true);
+      setTimeout(() => setCopiedPrompt(false), 2000);
+    } catch {
+      setErrorMsg("Clipboard copy blocked — please copy manually.");
+    }
+  }
+
+  function handleApplyBridgeJson() {
+    setErrorMsg("");
+    try {
+      const plan = extractJsonEditPlan(bridgeJsonInput);
+      onApplyAiPlan(plan);
+      setBridgeJsonInput("");
+      setSavedNotice("AI JSON Edits Applied!");
+      setTimeout(() => setSavedNotice(""), 2500);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Invalid JSON from AI.");
+    }
   }
 
   return (
@@ -78,24 +142,33 @@ export default function AiCopilotPanel({
       {/* Mode Switcher */}
       <div className="grid grid-cols-3 gap-1 rounded-xl border border-white/10 bg-[#090b12] p-1">
         <button
-          onClick={() => setMode("generate")}
-          className={`flex items-center justify-center gap-1 rounded-lg py-1.5 text-[11px] font-medium ${
-            mode === "generate" ? "bg-violet-600 text-white" : "text-gray-400 hover:text-white"
+          onClick={() => {
+            setMode("connect");
+            setErrorMsg("");
+          }}
+          className={`flex items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-semibold ${
+            mode === "connect" ? "bg-violet-600 text-white" : "text-gray-400 hover:text-white"
           }`}
         >
-          <Sparkles className="h-3 w-3" /> Video
+          <PlugZap className="h-3 w-3" /> API AI
         </button>
         <button
-          onClick={() => setMode("copilot")}
-          className={`flex items-center justify-center gap-1 rounded-lg py-1.5 text-[11px] font-medium ${
-            mode === "copilot" ? "bg-violet-600 text-white" : "text-gray-400 hover:text-white"
+          onClick={() => {
+            setMode("bridge");
+            setErrorMsg("");
+          }}
+          className={`flex items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-semibold ${
+            mode === "bridge" ? "bg-violet-600 text-white" : "text-gray-400 hover:text-white"
           }`}
         >
-          <Bot className="h-3 w-3" /> Copilot
+          <Link2 className="h-3 w-3" /> Web AI
         </button>
         <button
-          onClick={() => setMode("captions")}
-          className={`flex items-center justify-center gap-1 rounded-lg py-1.5 text-[11px] font-medium ${
+          onClick={() => {
+            setMode("captions");
+            setErrorMsg("");
+          }}
+          className={`flex items-center justify-center gap-1 rounded-lg py-1.5 text-[10px] font-semibold ${
             mode === "captions" ? "bg-violet-600 text-white" : "text-gray-400 hover:text-white"
           }`}
         >
@@ -103,122 +176,172 @@ export default function AiCopilotPanel({
         </button>
       </div>
 
-      {mode === "generate" && (
-        <div className="space-y-3">
-          <p className="text-[11px] text-gray-400">
-            InVideo-style 100% Free AI: Topic likhein aur multi-scene video banayein.
-          </p>
+      {/* Status Badge */}
+      <div className="flex items-center justify-between rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-[10px]">
+        <span className="flex items-center gap-1.5 text-gray-300">
+          <span
+            className={`h-2 w-2 rounded-full ${
+              isConnected ? "bg-emerald-400" : "bg-amber-400"
+            }`}
+          />
+          {isConnected ? `Connected: ${providerMeta.label}` : "No API Key Connected"}
+        </span>
+        {savedNotice && <span className="text-emerald-300 font-semibold">{savedNotice}</span>}
+      </div>
+
+      {mode === "connect" && (
+        <div className="space-y-2.5">
+          <div className="space-y-2 rounded-xl border border-white/10 bg-[#090b12] p-2.5">
+            <div>
+              <label className="mb-1 block text-[10px] text-gray-400">Choose Your AI</label>
+              <select
+                value={config.provider}
+                onChange={(e) => handleProviderChange(e.target.value as AiProviderId)}
+                className="w-full rounded-lg border border-white/10 bg-[#171b29] p-1.5 text-[11px] outline-none"
+              >
+                {AI_PROVIDERS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[10px] text-gray-400">Model</label>
+              <input
+                value={config.model}
+                onChange={(e) => setConfig({ ...config, model: e.target.value })}
+                placeholder={providerMeta.defaultModel}
+                className="w-full rounded-lg border border-white/10 bg-[#171b29] px-2 py-1.5 text-[11px] outline-none"
+              />
+            </div>
+
+            {config.provider === "custom" && (
+              <div>
+                <label className="mb-1 block text-[10px] text-gray-400">Base URL</label>
+                <input
+                  value={config.baseUrl || ""}
+                  onChange={(e) => setConfig({ ...config, baseUrl: e.target.value })}
+                  placeholder="http://localhost:11434/v1"
+                  className="w-full rounded-lg border border-white/10 bg-[#171b29] px-2 py-1.5 text-[11px] outline-none"
+                />
+              </div>
+            )}
+
+            <div>
+              <label className="mb-1 block text-[10px] text-gray-400">
+                API Key (stored only in your browser)
+              </label>
+              <input
+                type="password"
+                value={config.apiKey}
+                onChange={(e) => setConfig({ ...config, apiKey: e.target.value })}
+                placeholder={providerMeta.keyHint}
+                className="w-full rounded-lg border border-white/10 bg-[#171b29] px-2 py-1.5 text-[11px] outline-none"
+              />
+            </div>
+
+            <div className="flex gap-1.5">
+              <button
+                onClick={() => saveConfig(config)}
+                className="flex-1 rounded-lg bg-emerald-600 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-500"
+              >
+                {isConnected ? "Update Key" : "Connect AI"}
+              </button>
+              {isConnected && (
+                <button
+                  onClick={() => saveConfig({ ...config, apiKey: "" })}
+                  title="Disconnect"
+                  className="rounded-lg border border-white/10 bg-white/5 px-2.5 text-gray-400 hover:text-rose-400"
+                >
+                  <Unplug className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Chat with connected AI */}
+          {chatLog.length > 0 && (
+            <div className="max-h-36 space-y-1.5 overflow-y-auto rounded-xl border border-white/10 bg-[#090b12] p-2">
+              {chatLog.map((m, i) => (
+                <div
+                  key={i}
+                  className={`rounded-lg px-2 py-1 text-[11px] leading-relaxed ${
+                    m.role === "user"
+                      ? "ml-4 bg-violet-600/30 text-violet-100"
+                      : "mr-4 bg-white/5 text-gray-300"
+                  }`}
+                >
+                  {m.text}
+                </div>
+              ))}
+            </div>
+          )}
+
           <textarea
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
-            rows={3}
-            placeholder="e.g. Top 3 gaming tips for Free Fire players in Nepal"
-            className="w-full rounded-xl border border-white/10 bg-[#171b29] p-2.5 text-xs outline-none focus:border-violet-500"
+            rows={2}
+            placeholder="AI ko editing command dein (e.g. Make a 3-scene 9:16 gaming reel with cyberpunk filter)"
+            className="w-full rounded-xl border border-white/10 bg-[#171b29] p-2 text-xs outline-none focus:border-violet-500"
           />
 
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="mb-1 block text-[10px] text-gray-400">Style / Tone</label>
-              <select
-                value={tone}
-                onChange={(e) => setTone(e.target.value as typeof tone)}
-                className="w-full rounded-lg border border-white/10 bg-[#171b29] p-1.5 text-xs outline-none"
-              >
-                <option value="energetic">Energetic</option>
-                <option value="cinematic">Cinematic</option>
-                <option value="promo">Ad / Promo</option>
-                <option value="educational">Educational</option>
-              </select>
-            </div>
-            <div>
-              <label className="mb-1 block text-[10px] text-gray-400">Format</label>
-              <select
-                value={genRatio}
-                onChange={(e) => setGenRatio(e.target.value as AspectRatio)}
-                className="w-full rounded-lg border border-white/10 bg-[#171b29] p-1.5 text-xs outline-none"
-              >
-                <option value="9:16">9:16 Reels</option>
-                <option value="16:9">16:9 YouTube</option>
-                <option value="1:1">1:1 Square</option>
-              </select>
-            </div>
-          </div>
-
           <button
-            onClick={handleGenerateVideo}
-            disabled={generating || !prompt.trim()}
-            className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 py-2.5 text-xs font-semibold text-white hover:from-violet-500 hover:to-fuchsia-500 disabled:opacity-40"
+            onClick={handleRunConnectedAI}
+            disabled={loading || !prompt.trim()}
+            className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 py-2 text-xs font-semibold text-white hover:from-violet-500 hover:to-fuchsia-500 disabled:opacity-40"
           >
-            <Wand2 className="h-3.5 w-3.5" />
-            {generating ? "Generating Scenes..." : "Generate Video (Free)"}
+            {loading ? <Bot className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+            {loading ? "AI Editing..." : "Send to Connected AI"}
           </button>
-
-          <button
-            onClick={() => setShowKeyBox((v) => !v)}
-            className="flex w-full items-center justify-center gap-1 text-[10px] text-gray-500 hover:text-gray-300"
-          >
-            <KeyRound className="h-3 w-3" />
-            {showKeyBox ? "Hide Optional Gemini Key" : "Optional: Connect Free Gemini Key"}
-          </button>
-
-          {showKeyBox && (
-            <div className="rounded-lg border border-white/10 bg-[#090b12] p-2">
-              <input
-                type="password"
-                value={geminiKey}
-                onChange={(e) => {
-                  setGeminiKey(e.target.value);
-                  localStorage.setItem("editx_gemini_key", e.target.value);
-                }}
-                placeholder="AIza... (Optional free Google AI Studio key)"
-                className="w-full rounded border border-white/10 bg-[#171b29] px-2 py-1 text-[11px] outline-none"
-              />
-            </div>
-          )}
         </div>
       )}
 
-      {mode === "copilot" && (
-        <div className="flex flex-col space-y-2.5">
-          <div className="max-h-52 space-y-2 overflow-y-auto rounded-xl border border-white/10 bg-[#090b12] p-2.5">
-            {chatLog.map((m, i) => (
-              <div
-                key={i}
-                className={`rounded-lg px-2.5 py-1.5 text-[11px] leading-relaxed ${
-                  m.role === "user"
-                    ? "ml-4 bg-violet-600/30 text-violet-100"
-                    : "mr-4 bg-white/5 text-gray-300"
-                }`}
-              >
-                {m.text}
-              </div>
-            ))}
-          </div>
+      {mode === "bridge" && (
+        <div className="space-y-2.5">
+          <p className="text-[11px] leading-4 text-gray-400">
+            API Key nahi hai? <strong>ChatGPT, Claude, Gemini, Grok, ya Antigravity</strong> ke web chat se free editing karein:
+          </p>
 
-          <div className="flex gap-1.5">
-            <input
-              value={cmdInput}
-              onChange={(e) => setCmdInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") handleSendCommand();
-              }}
-              placeholder="Command likhein..."
-              className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#171b29] px-2.5 py-2 text-xs outline-none focus:border-violet-500"
-            />
-            <button
-              onClick={handleSendCommand}
-              className="rounded-lg bg-violet-600 px-3 text-white hover:bg-violet-500"
-            >
-              <Send className="h-3.5 w-3.5" />
-            </button>
-          </div>
+          <textarea
+            value={bridgeRequest}
+            onChange={(e) => setBridgeRequest(e.target.value)}
+            rows={2}
+            placeholder="1. Apna editing request likhein..."
+            className="w-full rounded-xl border border-white/10 bg-[#171b29] p-2 text-xs outline-none focus:border-violet-500"
+          />
+
+          <button
+            onClick={handleCopyBridgePrompt}
+            className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-violet-400/40 bg-violet-500/15 py-2 text-xs font-semibold text-violet-200 hover:bg-violet-500/25"
+          >
+            {copiedPrompt ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+            {copiedPrompt ? "Prompt Copied!" : "2. Copy Prompt for Any AI"}
+          </button>
+
+          <textarea
+            value={bridgeJsonInput}
+            onChange={(e) => setBridgeJsonInput(e.target.value)}
+            rows={3}
+            placeholder="3. AI ka JSON reply yahan paste karein..."
+            className="w-full rounded-xl border border-white/10 bg-[#090b12] p-2 font-mono text-[10px] outline-none focus:border-emerald-500"
+          />
+
+          <button
+            onClick={handleApplyBridgeJson}
+            disabled={!bridgeJsonInput.trim()}
+            className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-600 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+          >
+            <Sparkles className="h-3.5 w-3.5" /> 4. Apply AI JSON Edits
+          </button>
         </div>
       )}
 
       {mode === "captions" && (
-        <div className="space-y-3">
+        <div className="space-y-2.5">
           <p className="text-[11px] text-gray-400">
-            Apni script paste karein — AI automatically timed CapCut-style captions bana dega.
+            Apni script paste karein — timed CapCut-style subtitle layers ban jayenge.
           </p>
           <textarea
             value={captionScript}
@@ -234,10 +357,16 @@ export default function AiCopilotPanel({
               setCaptionScript("");
             }}
             disabled={!captionScript.trim()}
-            className="w-full rounded-xl bg-violet-600 py-2.5 text-xs font-semibold hover:bg-violet-500 disabled:opacity-40"
+            className="w-full rounded-xl bg-violet-600 py-2 text-xs font-semibold hover:bg-violet-500 disabled:opacity-40"
           >
             + Generate Timed Captions
           </button>
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2 text-[11px] text-rose-300">
+          {errorMsg}
         </div>
       )}
     </div>

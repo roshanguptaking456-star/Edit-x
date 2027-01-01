@@ -1,4 +1,4 @@
-import { ColorAdjustments, EditorTemplate, FilterPreset } from "@/types/editor";
+import { ClipTransform, ColorAdjustments, EditorTemplate, FilterPreset, TextLayer } from "@/types/editor";
 
 export const DEFAULT_ADJUSTMENTS: ColorAdjustments = {
   brightness: 100,
@@ -6,7 +6,49 @@ export const DEFAULT_ADJUSTMENTS: ColorAdjustments = {
   saturation: 100,
   blur: 0,
   vignette: 0,
+  hue: 0,
 };
+
+export const DEFAULT_TRANSFORM: ClipTransform = {
+  scale: 1,
+  rotation: 0,
+  flipX: false,
+  flipY: false,
+  opacity: 1,
+  fitMode: "contain",
+};
+
+export const TEXT_STYLE_PRESETS: {
+  name: string;
+  patch: Partial<TextLayer>;
+  previewClass: string;
+}[] = [
+  {
+    name: "Neon Glow",
+    patch: { color: "#22d3ee", bgColor: "rgba(15,23,42,0.75)", fontFamily: "impact", strokeColor: "#7c3aed", strokeWidth: 2, bold: true },
+    previewClass: "bg-slate-900 text-cyan-300 border-violet-500/60",
+  },
+  {
+    name: "YouTube Title",
+    patch: { color: "#fde047", bgColor: "transparent", fontFamily: "impact", strokeColor: "#000000", strokeWidth: 4, bold: true },
+    previewClass: "bg-zinc-900 text-yellow-300 border-yellow-500/50",
+  },
+  {
+    name: "Subtitle Pill",
+    patch: { color: "#ffffff", bgColor: "rgba(0,0,0,0.78)", fontFamily: "sans", strokeColor: "transparent", strokeWidth: 0, bold: true },
+    previewClass: "bg-black text-white border-white/20",
+  },
+  {
+    name: "Breaking News",
+    patch: { color: "#ffffff", bgColor: "#dc2626", fontFamily: "sans", strokeColor: "transparent", strokeWidth: 0, bold: true },
+    previewClass: "bg-red-600 text-white border-red-400/50",
+  },
+  {
+    name: "Minimal Serif",
+    patch: { color: "#f8fafc", bgColor: "transparent", fontFamily: "serif", strokeColor: "transparent", strokeWidth: 0, bold: false, italic: true },
+    previewClass: "bg-slate-800 text-slate-100 border-white/20 italic font-serif",
+  },
+];
 
 export const FILTER_PRESETS: {
   name: string;
@@ -77,6 +119,7 @@ export function buildFilterString(
   if (adj.contrast !== 100) parts.push(`contrast(${adj.contrast / 100})`);
   if (adj.saturation !== 100) parts.push(`saturate(${adj.saturation / 100})`);
   if (adj.blur > 0) parts.push(`blur(${adj.blur}px)`);
+  if (adj.hue && adj.hue !== 0) parts.push(`hue-rotate(${adj.hue}deg)`);
   return parts.length > 0 ? parts.join(" ") : "none";
 }
 

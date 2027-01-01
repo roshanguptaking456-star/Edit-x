@@ -12,6 +12,8 @@ import {
   AspectRatio,
   AudioTrackItem,
   EditorTemplate,
+  ExportFps,
+  ExportResolution,
   LayerAnimation,
   MediaClip,
   StickerLayer,
@@ -19,9 +21,10 @@ import {
 } from "@/types/editor";
 import { exportProjectVideo } from "@/utils/exportVideo";
 import {
-  AiCommandAction,
-  AiGeneratedProject,
+  AiEditPlan,
   generateTimedCaptions,
+  planToMaterializedEdits,
+  TimelineSummary,
 } from "@/utils/aiEngine";
 import { loadProjectFromDB, saveProjectToDB } from "@/utils/projectStorage";
 import { ArrowLeft, Check, Pause, Play, Redo2, Save, SkipBack, Undo2 } from "lucide-react";
@@ -116,6 +119,8 @@ function EditorWorkspace() {
   const [playing, setPlaying] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
+  const [exportResolution, setExportResolution] = useState<ExportResolution>("720p");
+  const [exportFps, setExportFps] = useState<ExportFps>(30);
   const [statusMsg, setStatusMsg] = useState("");
   const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "idle">("idle");
   const hasLoadedRef = useRef(false);
@@ -608,6 +613,8 @@ function EditorWorkspace() {
     try {
       await exportProjectVideo({
         aspectRatio,
+        resolution: exportResolution,
+        fps: exportFps,
         clips,
         texts,
         stickers,
@@ -615,7 +622,7 @@ function EditorWorkspace() {
         totalDuration,
         onProgress: setExportProgress,
       });
-      setStatusMsg("Video exported successfully!");
+      setStatusMsg(`Exported ${exportResolution} ${exportFps}fps WebM!`);
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "Export failed.");
     } finally {
@@ -623,50 +630,187 @@ function EditorWorkspace() {
     }
   }
 
-  function handleApplyAiProject(proj: AiGeneratedProject) {
+  function handleDuplicateTarget(
+    type: "clip" | "text" | "sticker" | "audio",
+    id: string
+  ) {
     pushHistory();
-    setAspectRatio(proj.aspectRatio);
-    setClips(proj.clips);
-    setTexts(proj.texts);
-    setStickers(proj.stickers);
-    setCurrentTime(0);
-    setStatusMsg("AI Video generated! Press Play to preview.");
+    const stamp = Date.now();
+    if (type === "clip") {
+      const idx = clips.findIndex((c) => c.id === id);
+      if (idx < 0) return;
+      const copy: MediaClip = {
+        ...clips[idx],
+        id: `clip-dup-${stamp}`,
+        name: `${clips[idx].name} (copy)`,
+      };
+      const next = [...clips];
+      next.splice(idx + 1, 0, copy);
+      setClips(next);
+      setSelectedTarget({ type: "clip", id: copy.id });
+    } else if (type === "text") {
+      const item = texts.find((t) => t.id === id);
+      if (!item) return;
+      const copy: TextLayer = {
+        ...item,
+        id: `txt-dup-${stamp}`,
+        y: Math.min(92, item.y + 8),
+      };
+      setTexts((p) => [...p, copy]);
+      setSelectedTarget({ type: "text", id: copy.id });
+    } else if (type === "sticker") {
+      const item = stickers.find((s) => s.id === id);
+      if (!item) return;
+      const copy: StickerLayer = {
+        ...item,
+        id: `stk-dup-${stamp}`,
+        x: Math.min(92, item.x + 8),
+      };
+      setStickers((p) => [...p, copy]);
+      setSelectedTarget({ type: "sticker", id: copy.id });
+    } else if (type === "audio") {
+      const item = audioTracks.find((a) => a.id === id);
+      if (!item) return;
+      const copy: AudioTrackItem = {
+        ...item,
+        id: `aud-dup-${stamp}`,
+        name: `${item.name} (copy)`,
+        startTime: Number((item.startTime + 1).toFixed(1)),
+      };
+      setAudioTracks((p) => [...p, copy]);
+      setSelectedTarget({ type: "audio", id: copy.id });
+    }
+    setStatusMsg("Duplicated!");
   }
 
-  function handleExecuteAiCommand(action: AiCommandAction) {
+  function handleFreezeFrame() {
+    const vid = videoRef.current;
+    if (!vid || !vid.videoWidth || !vid.videoHeight) {
+      setStatusMsg("Play/pause a video frame first to freeze it.");
+      return;
+    }
+    const c = document.createElement("canvas");
+    c.width = vid.videoWidth;
+    c.height = vid.videoHeight;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    ctx.drawImage(vid, 0, 0, c.width, c.height);
+    const dataUrl = c.toDataURL("image/png");
     pushHistory();
-    if (action.setRatio) setAspectRatio(action.setRatio);
-    if (action.setFilter && selectedClip) {
-      setClips((prev) =>
-        prev.map((c) => (c.id === selectedClip.id ? { ...c, filter: action.setFilter! } : c))
-      );
-    }
-    if (action.setTransition && selectedClip) {
-      setClips((prev) =>
-        prev.map((c) =>
-          c.id === selectedClip.id ? { ...c, transition: action.setTransition! } : c
-        )
-      );
-    }
-    if (action.setSpeed && selectedClip) {
-      setClips((prev) =>
-        prev.map((c) => (c.id === selectedClip.id ? { ...c, speed: action.setSpeed! } : c))
-      );
-    }
-    if (action.addText) {
-      handleAddText(action.addText, "impact", "#ffffff", "rgba(0,0,0,0.65)", "pop");
-    }
-    if (action.addSticker) {
-      const isBadge = action.addSticker === "SUBSCRIBE";
-      handleAddSticker(
-        action.addSticker,
-        isBadge ? "badge" : "emoji",
-        isBadge ? "#dc2626" : undefined,
-        isBadge ? "#ffffff" : undefined
-      );
-    }
-    setStatusMsg(action.reply);
+    const freezeClip: MediaClip = {
+      id: `clip-freeze-${Date.now()}`,
+      name: `Freeze Frame`,
+      type: "image",
+      url: dataUrl,
+      duration: 3,
+      trimStart: 0,
+      trimEnd: 3,
+      volume: 0,
+      muted: true,
+      speed: 1,
+      filter: activeClip?.filter || "none",
+      adjustments: { ...(activeClip?.adjustments || DEFAULT_ADJUSTMENTS) },
+      transition: "none",
+    };
+    setClips((prev) => [...prev, freezeClip]);
+    setSelectedTarget({ type: "clip", id: freezeClip.id });
+    setStatusMsg("Freeze frame added to timeline!");
   }
+
+  function handleSnapshotPng() {
+    const vid = videoRef.current;
+    if (vid && vid.videoWidth && vid.videoHeight) {
+      const c = document.createElement("canvas");
+      c.width = vid.videoWidth;
+      c.height = vid.videoHeight;
+      const ctx = c.getContext("2d");
+      if (!ctx) return;
+      ctx.drawImage(vid, 0, 0, c.width, c.height);
+      const a = document.createElement("a");
+      a.href = c.toDataURL("image/png");
+      a.download = `edit-x-snapshot-${Date.now()}.png`;
+      a.click();
+      setStatusMsg("PNG snapshot saved!");
+      return;
+    }
+    if (activeClip?.type === "image" && activeClip.url) {
+      const a = document.createElement("a");
+      a.href = activeClip.url;
+      a.download = `edit-x-snapshot-${Date.now()}.png`;
+      a.click();
+      setStatusMsg("PNG snapshot saved!");
+      return;
+    }
+    setStatusMsg("Import a video or image frame to capture a PNG snapshot.");
+  }
+
+  function handleApplyAiPlan(plan: AiEditPlan) {
+    pushHistory();
+    const edits = planToMaterializedEdits(plan, totalDuration || 6);
+    if (edits.aspectRatio) setAspectRatio(edits.aspectRatio);
+    if (edits.clips && edits.clips.length > 0) {
+      setClips(edits.clips);
+      setCurrentTime(0);
+    }
+    if (edits.texts && edits.texts.length > 0) {
+      if (edits.clips && edits.clips.length > 0) {
+        setTexts(edits.texts);
+      } else {
+        setTexts((prev) => [...prev, ...edits.texts!]);
+      }
+    }
+    if (edits.stickers && edits.stickers.length > 0) {
+      if (edits.clips && edits.clips.length > 0) {
+        setStickers(edits.stickers);
+      } else {
+        setStickers((prev) => [...prev, ...edits.stickers!]);
+      }
+    }
+    if (edits.setFilter && !edits.clips) {
+      setClips((prev) =>
+        prev.map((c) => (c.id === (selectedClip?.id || activeClip?.id) ? { ...c, filter: edits.setFilter! } : c))
+      );
+    }
+    if (edits.setTransition && !edits.clips) {
+      setClips((prev) =>
+        prev.map((c) => (c.id === (selectedClip?.id || activeClip?.id) ? { ...c, transition: edits.setTransition! } : c))
+      );
+    }
+    if (edits.setSpeed && !edits.clips) {
+      setClips((prev) =>
+        prev.map((c) => (c.id === (selectedClip?.id || activeClip?.id) ? { ...c, speed: edits.setSpeed! } : c))
+      );
+    }
+    setStatusMsg(edits.reply);
+  }
+
+  const timelineSummary: TimelineSummary = useMemo(
+    () => ({
+      aspectRatio,
+      totalDuration,
+      clips: clips.map((c) => ({
+        name: c.name,
+        type: c.type,
+        duration: Number((c.trimEnd - c.trimStart).toFixed(1)),
+        filter: c.filter,
+        transition: c.transition,
+        speed: c.speed,
+      })),
+      texts: texts.map((t) => ({
+        text: t.text,
+        startTime: t.startTime,
+        endTime: t.endTime,
+        animation: t.animation,
+      })),
+      stickers: stickers.map((s) => ({
+        content: s.content,
+        kind: s.kind,
+        startTime: s.startTime,
+        endTime: s.endTime,
+      })),
+    }),
+    [aspectRatio, totalDuration, clips, texts, stickers]
+  );
 
   function handleGenerateCaptions(script: string) {
     pushHistory();
@@ -775,13 +919,13 @@ function EditorWorkspace() {
           activeTab={activeTab}
           onTabChange={setActiveTab}
           aspectRatio={aspectRatio}
+          timelineSummary={timelineSummary}
           clips={clips}
           activeClip={selectedClip}
           onUploadMedia={handleUploadMedia}
           onAddColorSlide={handleAddColorSlide}
           onApplyTemplate={handleApplyTemplate}
-          onApplyAiProject={handleApplyAiProject}
-          onExecuteAiCommand={handleExecuteAiCommand}
+          onApplyAiPlan={handleApplyAiPlan}
           onGenerateCaptions={handleGenerateCaptions}
           onAddText={handleAddText}
           onAddSticker={handleAddSticker}
@@ -873,6 +1017,10 @@ function EditorWorkspace() {
         <RightInspector
           aspectRatio={aspectRatio}
           onAspectRatioChange={setAspectRatio}
+          exportResolution={exportResolution}
+          onExportResolutionChange={setExportResolution}
+          exportFps={exportFps}
+          onExportFpsChange={setExportFps}
           totalDuration={totalDuration}
           selectedTarget={selectedTarget}
           selectedClip={selectedClip}
@@ -891,6 +1039,9 @@ function EditorWorkspace() {
           onUpdateAudio={(id, patch) =>
             setAudioTracks((prev) => prev.map((a) => (a.id === id ? { ...a, ...patch } : a)))
           }
+          onDuplicateTarget={handleDuplicateTarget}
+          onFreezeFrame={handleFreezeFrame}
+          onSnapshotPng={handleSnapshotPng}
           onDeleteTarget={handleDeleteTarget}
           onExport={handleExport}
           isExporting={isExporting}

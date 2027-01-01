@@ -1,43 +1,51 @@
-import { buildFilterString } from "@/data/presets";
+import { buildFilterString, DEFAULT_TRANSFORM } from "@/data/presets";
 import {
   AspectRatio,
   AudioTrackItem,
+  ExportFps,
+  ExportResolution,
   LayerAnimation,
   MediaClip,
   StickerLayer,
   TextLayer,
 } from "@/types/editor";
 
-function getCanvasSize(aspectRatio: AspectRatio): { width: number; height: number } {
+function getCanvasSize(
+  aspectRatio: AspectRatio,
+  resolution: ExportResolution = "720p"
+): { width: number; height: number } {
+  const mult = resolution === "1080p" ? 1.5 : 1;
   switch (aspectRatio) {
     case "9:16":
-      return { width: 720, height: 1280 };
+      return { width: Math.round(720 * mult), height: Math.round(1280 * mult) };
     case "1:1":
-      return { width: 1080, height: 1080 };
+      return { width: Math.round(720 * mult), height: Math.round(720 * mult) };
     case "4:5":
-      return { width: 864, height: 1080 };
+      return { width: Math.round(720 * mult), height: Math.round(900 * mult) };
     case "16:9":
     default:
-      return { width: 1280, height: 720 };
+      return { width: Math.round(1280 * mult), height: Math.round(720 * mult) };
   }
 }
 
 function getFontString(
   fontFamily: TextLayer["fontFamily"],
   size: number,
-  bold: boolean
+  bold: boolean,
+  italic?: boolean
 ): string {
+  const style = italic ? "italic " : "";
   const weight = bold ? "bold " : "";
   switch (fontFamily) {
     case "serif":
-      return `${weight}${size}px Georgia, serif`;
+      return `${style}${weight}${size}px Georgia, serif`;
     case "mono":
-      return `${weight}${size}px monospace`;
+      return `${style}${weight}${size}px monospace`;
     case "impact":
-      return `900 ${size}px Impact, "Arial Black", sans-serif`;
+      return `${style}900 ${size}px Impact, "Arial Black", sans-serif`;
     case "sans":
     default:
-      return `${weight}${size}px Arial, Helvetica, sans-serif`;
+      return `${style}${weight}${size}px Arial, Helvetica, sans-serif`;
   }
 }
 
@@ -77,25 +85,29 @@ function computeLayerAnimTransform(
   }
 }
 
-function drawCoverImage(
+function drawFittedImage(
   ctx: CanvasRenderingContext2D,
   source: CanvasImageSource,
   srcW: number,
   srcH: number,
   destW: number,
-  destH: number
+  destH: number,
+  fitMode: "contain" | "cover"
 ) {
   if (!srcW || !srcH) return;
-  const scale = Math.min(destW / srcW, destH / srcH);
+  const scale =
+    fitMode === "cover"
+      ? Math.max(destW / srcW, destH / srcH)
+      : Math.min(destW / srcW, destH / srcH);
   const w = srcW * scale;
   const h = srcH * scale;
-  const x = (destW - w) / 2;
-  const y = (destH - h) / 2;
-  ctx.drawImage(source, x, y, w, h);
+  ctx.drawImage(source, -w / 2, -h / 2, w, h);
 }
 
 export interface ExportOptions {
   aspectRatio: AspectRatio;
+  resolution?: ExportResolution;
+  fps?: ExportFps;
   clips: MediaClip[];
   texts: TextLayer[];
   stickers: StickerLayer[];
@@ -105,7 +117,17 @@ export interface ExportOptions {
 }
 
 export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
-  const { aspectRatio, clips, texts, stickers, audioTracks, totalDuration, onProgress } = opts;
+  const {
+    aspectRatio,
+    resolution = "720p",
+    fps = 30,
+    clips,
+    texts,
+    stickers,
+    audioTracks,
+    totalDuration,
+    onProgress,
+  } = opts;
 
   if (typeof window === "undefined" || !("MediaRecorder" in window)) {
     throw new Error("Video export (MediaRecorder) is not supported in this browser.");
@@ -114,14 +136,13 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
     throw new Error("Add at least one clip or template before exporting.");
   }
 
-  const { width, height } = getCanvasSize(aspectRatio);
+  const { width, height } = getCanvasSize(aspectRatio, resolution);
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("Canvas 2D context unavailable.");
 
-  // Preload media elements for each clip
   const loadedElements = await Promise.all(
     clips.map(async (clip) => {
       if (clip.type === "video") {
@@ -152,20 +173,24 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
     })
   );
 
-  // Setup Web Audio mixing for audioTracks
-  const stream = canvas.captureStream(30);
+  const stream = canvas.captureStream(fps);
   const audioCtx = new AudioContext();
   const dest = audioCtx.createMediaStreamDestination();
-  const activeAudioNodes: { audioEl: HTMLAudioElement; startTime: number; started: boolean }[] = [];
+  const activeAudioNodes: {
+    audioEl: HTMLAudioElement;
+    track: AudioTrackItem;
+    started: boolean;
+  }[] = [];
 
   for (const track of audioTracks) {
     if (track.muted || !track.url) continue;
     const audioEl = new Audio(track.url);
     audioEl.crossOrigin = "anonymous";
     audioEl.volume = track.volume;
+    audioEl.playbackRate = track.speed || 1;
     const src = audioCtx.createMediaElementSource(audioEl);
     src.connect(dest);
-    activeAudioNodes.push({ audioEl, startTime: track.startTime, started: false });
+    activeAudioNodes.push({ audioEl, track, started: false });
   }
 
   if (activeAudioNodes.length > 0) {
@@ -177,26 +202,26 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
     ? "video/webm;codecs=vp9"
     : "video/webm";
 
-  const recorder = new MediaRecorder(stream, { mimeType });
+  const recorder = new MediaRecorder(stream, {
+    mimeType,
+    videoBitsPerSecond: resolution === "1080p" ? 6_000_000 : 3_000_000,
+  });
   const chunks: BlobPart[] = [];
   recorder.ondataavailable = (e) => {
     if (e.data.size > 0) chunks.push(e.data);
   };
 
-  // Compute clip timeline ranges
   const clipRanges: { start: number; end: number; clip: MediaClip; mediaIndex: number }[] = [];
   let cursor = 0;
   clips.forEach((clip, idx) => {
-    const dur = Math.max(0.2, clip.trimEnd - clip.trimStart);
+    const dur = Math.max(0.2, (clip.trimEnd - clip.trimStart) / (clip.speed || 1));
     clipRanges.push({ start: cursor, end: cursor + dur, clip, mediaIndex: idx });
     cursor += dur;
   });
 
   const exportPromise = new Promise<void>((resolve, reject) => {
     recorder.onstop = () => {
-      activeAudioNodes.forEach((n) => {
-        n.audioEl.pause();
-      });
+      activeAudioNodes.forEach((n) => n.audioEl.pause());
       loadedElements.forEach((m) => {
         if (m.kind === "video") m.el.pause();
       });
@@ -207,7 +232,7 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `edit-x-export-${Date.now()}.webm`;
+      a.download = `edit-x-${resolution}-${fps}fps-${Date.now()}.webm`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 2000);
       onProgress(100);
@@ -229,29 +254,41 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
 
     onProgress(Math.min(99, Math.round((elapsed / totalDuration) * 100)));
 
-    // Trigger audio tracks at their startTime
     for (const node of activeAudioNodes) {
-      if (!node.started && elapsed >= node.startTime) {
+      const { audioEl, track } = node;
+      if (!node.started && elapsed >= track.startTime) {
         node.started = true;
-        node.audioEl.currentTime = 0;
-        node.audioEl.play().catch(() => {});
+        audioEl.currentTime = 0;
+        audioEl.play().catch(() => {});
+      }
+      if (node.started) {
+        const local = elapsed - track.startTime;
+        let vol = track.volume;
+        if (track.fadeIn && local < 1) vol *= Math.max(0, local);
+        if (track.fadeOut && track.duration - local < 1) {
+          vol *= Math.max(0, track.duration - local);
+        }
+        audioEl.volume = Math.min(1, Math.max(0, vol));
       }
     }
 
-    // Clear canvas
     ctx.fillStyle = "#000000";
     ctx.fillRect(0, 0, width, height);
 
-    // Find current clip
-    const range = clipRanges.find((r) => elapsed >= r.start && elapsed < r.end) || clipRanges[clipRanges.length - 1];
+    const range =
+      clipRanges.find((r) => elapsed >= r.start && elapsed < r.end) ||
+      clipRanges[clipRanges.length - 1];
     if (range) {
       const { clip, mediaIndex, start } = range;
       const localTime = elapsed - start;
       const media = loadedElements[mediaIndex];
+      const tr = clip.transform || DEFAULT_TRANSFORM;
 
       if (mediaIndex !== lastActiveClipIndex) {
-        // Pause previous video
-        if (lastActiveClipIndex >= 0 && loadedElements[lastActiveClipIndex]?.kind === "video") {
+        if (
+          lastActiveClipIndex >= 0 &&
+          loadedElements[lastActiveClipIndex]?.kind === "video"
+        ) {
           (loadedElements[lastActiveClipIndex].el as HTMLVideoElement).pause();
         }
         lastActiveClipIndex = mediaIndex;
@@ -263,18 +300,17 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
 
       ctx.save();
       ctx.filter = buildFilterString(clip.filter, clip.adjustments);
+      ctx.globalAlpha = tr.opacity;
 
-      // Apply clip transition in first 0.8s
+      ctx.translate(width / 2, height / 2);
+
       const transDur = 0.8;
       if (localTime < transDur && clip.transition !== "none") {
         const tp = localTime / transDur;
-        if (clip.transition === "fade") {
-          ctx.globalAlpha = tp;
-        } else if (clip.transition === "zoom") {
+        if (clip.transition === "fade") ctx.globalAlpha *= tp;
+        else if (clip.transition === "zoom") {
           const s = 1 + (1 - tp) * 0.25;
-          ctx.translate(width / 2, height / 2);
           ctx.scale(s, s);
-          ctx.translate(-width / 2, -height / 2);
         } else if (clip.transition === "slide-left") {
           ctx.translate((1 - tp) * width, 0);
         } else if (clip.transition === "slide-right") {
@@ -282,22 +318,40 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
         }
       }
 
+      ctx.rotate((tr.rotation * Math.PI) / 180);
+      ctx.scale(tr.flipX ? -tr.scale : tr.scale, tr.flipY ? -tr.scale : tr.scale);
+
       if (media.kind === "video") {
-        drawCoverImage(ctx, media.el, media.el.videoWidth, media.el.videoHeight, width, height);
+        drawFittedImage(
+          ctx,
+          media.el,
+          media.el.videoWidth,
+          media.el.videoHeight,
+          width,
+          height,
+          tr.fitMode
+        );
       } else if (media.kind === "image") {
-        drawCoverImage(ctx, media.el, media.el.naturalWidth, media.el.naturalHeight, width, height);
+        drawFittedImage(
+          ctx,
+          media.el,
+          media.el.naturalWidth,
+          media.el.naturalHeight,
+          width,
+          height,
+          tr.fitMode
+        );
       } else {
-        const grad = ctx.createLinearGradient(0, 0, width, height);
+        const grad = ctx.createLinearGradient(-width / 2, -height / 2, width / 2, height / 2);
         grad.addColorStop(0, "#312e81");
         grad.addColorStop(0.5, "#6d28d9");
         grad.addColorStop(1, "#be185d");
         ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, width, height);
+        ctx.fillRect(-width / 2, -height / 2, width, height);
       }
 
       ctx.restore();
 
-      // Flash transition overlay
       if (clip.transition === "flash" && localTime < 0.4) {
         ctx.save();
         ctx.fillStyle = `rgba(255,255,255,${1 - localTime / 0.4})`;
@@ -305,7 +359,6 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
         ctx.restore();
       }
 
-      // Vignette
       if (clip.adjustments.vignette > 0) {
         const vigAlpha = (clip.adjustments.vignette / 100) * 0.75;
         const radGrad = ctx.createRadialGradient(
@@ -323,7 +376,6 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
       }
     }
 
-    // Draw timed Text layers
     const scaleFactor = width / 480;
     for (const layer of texts) {
       if (elapsed < layer.startTime || elapsed > layer.endTime || !layer.text.trim()) continue;
@@ -340,8 +392,8 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
       ctx.globalAlpha = layer.opacity * anim.opacity;
 
       const scaledFont = Math.round(layer.fontSize * scaleFactor * 0.65);
-      ctx.font = getFontString(layer.fontFamily, scaledFont, layer.bold);
-      ctx.textAlign = "center";
+      ctx.font = getFontString(layer.fontFamily, scaledFont, layer.bold, layer.italic);
+      ctx.textAlign = layer.align || "center";
       ctx.textBaseline = "middle";
 
       const displayStr =
@@ -365,6 +417,12 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
         ctx.fill();
       }
 
+      if (layer.strokeWidth && layer.strokeWidth > 0 && layer.strokeColor !== "transparent") {
+        ctx.lineWidth = layer.strokeWidth * scaleFactor * 0.8;
+        ctx.strokeStyle = layer.strokeColor || "#000000";
+        ctx.strokeText(displayStr, 0, 0, width * 0.9);
+      }
+
       ctx.shadowColor = "rgba(0,0,0,0.75)";
       ctx.shadowBlur = 8;
       ctx.fillStyle = layer.color;
@@ -372,7 +430,6 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
       ctx.restore();
     }
 
-    // Draw timed Sticker / Emoji layers
     for (const st of stickers) {
       if (elapsed < st.startTime || elapsed > st.endTime) continue;
       const localT = elapsed - st.startTime;
@@ -384,7 +441,7 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
       const py = (st.y / 100) * height + anim.offsetY;
       ctx.translate(px, py);
       ctx.rotate(((st.rotation + anim.rotOffset) * Math.PI) / 180);
-      ctx.scale(anim.scale, anim.scale);
+      ctx.scale(st.flipX ? -anim.scale : anim.scale, anim.scale);
       ctx.globalAlpha = st.opacity * anim.opacity;
 
       if (st.kind === "badge") {

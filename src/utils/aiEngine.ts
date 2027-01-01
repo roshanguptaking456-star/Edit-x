@@ -1,19 +1,79 @@
-import { DEFAULT_ADJUSTMENTS } from "@/data/presets";
+import { DEFAULT_ADJUSTMENTS, DEFAULT_TRANSFORM } from "@/data/presets";
 import {
+  AiConnectionConfig,
+  AiProviderId,
   AspectRatio,
   FilterPreset,
+  LayerAnimation,
   MediaClip,
   StickerLayer,
   TextLayer,
   TransitionType,
 } from "@/types/editor";
 
-export interface AiGeneratedProject {
-  clips: MediaClip[];
-  texts: TextLayer[];
-  stickers: StickerLayer[];
+export const AI_PROVIDERS: {
+  id: AiProviderId;
+  label: string;
+  defaultModel: string;
+  keyHint: string;
+  defaultBaseUrl?: string;
+}[] = [
+  { id: "openai", label: "ChatGPT (OpenAI)", defaultModel: "gpt-4o-mini", keyHint: "sk-..." },
+  { id: "anthropic", label: "Claude (Anthropic)", defaultModel: "claude-3-5-sonnet-latest", keyHint: "sk-ant-..." },
+  { id: "gemini", label: "Gemini (Google)", defaultModel: "gemini-2.0-flash", keyHint: "AIza..." },
+  { id: "xai", label: "Grok (xAI)", defaultModel: "grok-2-latest", keyHint: "xai-..." },
+  { id: "openrouter", label: "OpenRouter (Free/All)", defaultModel: "meta-llama/llama-3.3-70b-instruct:free", keyHint: "sk-or-..." },
+  { id: "groq", label: "Groq (Ultra-Fast Free)", defaultModel: "llama-3.3-70b-versatile", keyHint: "gsk_..." },
+  { id: "custom", label: "Custom / Ollama / Local", defaultModel: "llama3.2", keyHint: "ollama or key", defaultBaseUrl: "http://localhost:11434/v1" },
+];
+
+export interface AiEditPlan {
+  reply?: string;
+  aspectRatio?: AspectRatio;
+  replaceScenes?: {
+    title: string;
+    subtitle?: string;
+    emoji?: string;
+    duration?: number;
+    filter?: FilterPreset;
+    transition?: TransitionType;
+    gradient?: string;
+  }[];
+  setFilter?: FilterPreset;
+  setTransition?: TransitionType;
+  setSpeed?: number;
+  addTexts?: {
+    text: string;
+    x?: number;
+    y?: number;
+    color?: string;
+    bgColor?: string;
+    fontSize?: number;
+    fontFamily?: "sans" | "serif" | "mono" | "impact";
+    animation?: LayerAnimation;
+    startTime?: number;
+    endTime?: number;
+  }[];
+  addStickers?: {
+    content: string;
+    kind?: "emoji" | "badge";
+    x?: number;
+    y?: number;
+    size?: number;
+    bgColor?: string;
+    textColor?: string;
+    animation?: LayerAnimation;
+    startTime?: number;
+    endTime?: number;
+  }[];
+}
+
+export interface TimelineSummary {
   aspectRatio: AspectRatio;
-  narrationScript: string;
+  totalDuration: number;
+  clips: { name: string; type: string; duration: number; filter: string; transition: string; speed: number }[];
+  texts: { text: string; startTime: number; endTime: number; animation: string }[];
+  stickers: { content: string; kind: string; startTime: number; endTime: number }[];
 }
 
 const SCENE_GRADIENTS = [
@@ -23,287 +83,246 @@ const SCENE_GRADIENTS = [
   "linear-gradient(135deg, #064e3b 0%, #059669 55%, #10b981 100%)",
 ];
 
-function buildSmartScenesOffline(
-  prompt: string,
-  aspectRatio: AspectRatio,
-  tone: "energetic" | "cinematic" | "promo" | "educational"
-): AiGeneratedProject {
-  const clean = prompt.trim() || "Amazing Video Story";
-  const words = clean.split(/\s+/);
-  const hookTitle = words.slice(0, 5).join(" ").toUpperCase();
+const SYSTEM_SCHEMA_PROMPT = `You are Edit-X AI Video Editor Copilot.
+Respond with ONLY a valid JSON object (no markdown commentary outside JSON) following this schema:
+{
+  "reply": "short helpful message explaining edits made",
+  "aspectRatio": "16:9" | "9:16" | "1:1" | "4:5",
+  "setFilter": "none"|"warm"|"vintage"|"grayscale"|"bright"|"cool"|"cyberpunk"|"cinematic"|"dramatic",
+  "setTransition": "none"|"fade"|"zoom"|"slide-left"|"slide-right"|"flash",
+  "setSpeed": number (0.5 to 2),
+  "replaceScenes": [
+    { "title": "MAX 5 WORDS", "subtitle": "max 8 words", "emoji": "1 emoji", "duration": 3.5, "filter": "bright", "transition": "zoom" }
+  ],
+  "addTexts": [
+    { "text": "...", "x": 50, "y": 50, "color": "#ffffff", "bgColor": "rgba(0,0,0,0.6)", "fontSize": 32, "fontFamily": "impact"|"sans"|"serif"|"mono", "animation": "pop"|"fade-in"|"slide-up"|"slide-left"|"pulse"|"bounce"|"typewriter", "startTime": 0, "endTime": 5 }
+  ],
+  "addStickers": [
+    { "content": "🔥" or "SUBSCRIBE", "kind": "emoji"|"badge", "x": 75, "y": 25, "size": 44, "bgColor": "#dc2626", "textColor": "#ffffff", "animation": "bounce"|"pop"|"pulse"|"float", "startTime": 0, "endTime": 5 }
+  ]
+}
+Include only the keys needed to fulfill the user's request.`;
 
-  const filterMap: Record<typeof tone, FilterPreset> = {
-    energetic: "bright",
-    cinematic: "cinematic",
-    promo: "warm",
-    educational: "cool",
-  };
+export function buildBridgePrompt(userRequest: string, summary: TimelineSummary): string {
+  return `${SYSTEM_SCHEMA_PROMPT}
 
-  const transMap: Record<typeof tone, TransitionType> = {
-    energetic: "zoom",
-    cinematic: "fade",
-    promo: "flash",
-    educational: "slide-left",
-  };
+CURRENT EDIT-X PROJECT STATE:
+${JSON.stringify(summary, null, 2)}
 
-  const scenes = [
-    {
-      title: hookTitle,
-      subtitle: "Wait till the end!",
-      emoji: tone === "promo" ? "🔥" : tone === "energetic" ? "⚡" : "✨",
-      dur: 3.5,
-    },
-    {
-      title: words.length > 5 ? words.slice(5, 11).join(" ") : `Why ${words[0] || "This"} Matters`,
-      subtitle: "Key highlight & story",
-      emoji: "✨",
-      dur: 4.0,
-    },
-    {
-      title: tone === "promo" ? "GET STARTED TODAY" : "FOLLOW FOR MORE!",
-      subtitle: clean.slice(0, 48),
-      emoji: "🚀",
-      dur: 3.5,
-    },
-  ];
+USER REQUEST:
+"${userRequest}"
 
-  const clips: MediaClip[] = [];
-  const texts: TextLayer[] = [];
-  const stickers: StickerLayer[] = [];
-  let tCursor = 0;
-
-  scenes.forEach((sc, idx) => {
-    const start = tCursor;
-    const end = Number((tCursor + sc.dur).toFixed(2));
-    tCursor = end;
-
-    clips.push({
-      id: `ai-clip-${Date.now()}-${idx}`,
-      name: `AI Scene ${idx + 1}`,
-      type: "color",
-      url: "",
-      bgGradient: SCENE_GRADIENTS[idx % SCENE_GRADIENTS.length],
-      duration: sc.dur,
-      trimStart: 0,
-      trimEnd: sc.dur,
-      volume: 1,
-      muted: false,
-      speed: 1,
-      filter: filterMap[tone],
-      adjustments: { ...DEFAULT_ADJUSTMENTS },
-      transition: transMap[tone],
-    });
-
-    texts.push({
-      id: `ai-txt-main-${Date.now()}-${idx}`,
-      text: sc.title,
-      x: 50,
-      y: 42,
-      fontSize: 36,
-      color: "#ffffff",
-      bgColor: "transparent",
-      fontFamily: tone === "cinematic" ? "serif" : "impact",
-      bold: true,
-      animation: idx === 0 ? "pop" : "slide-up",
-      startTime: start,
-      endTime: end,
-      rotation: 0,
-      opacity: 1,
-    });
-
-    texts.push({
-      id: `ai-txt-sub-${Date.now()}-${idx}`,
-      text: sc.subtitle,
-      x: 50,
-      y: 62,
-      fontSize: 18,
-      color: "#fde047",
-      bgColor: "rgba(0,0,0,0.55)",
-      fontFamily: "sans",
-      bold: true,
-      animation: "fade-in",
-      startTime: Number((start + 0.3).toFixed(2)),
-      endTime: end,
-      rotation: 0,
-      opacity: 1,
-    });
-
-    stickers.push({
-      id: `ai-stk-${Date.now()}-${idx}`,
-      content: sc.emoji,
-      kind: "emoji",
-      x: idx % 2 === 0 ? 78 : 22,
-      y: 22,
-      size: 46,
-      rotation: idx % 2 === 0 ? 8 : -8,
-      opacity: 1,
-      animation: "bounce",
-      startTime: start,
-      endTime: end,
-    });
-  });
-
-  if (tone === "promo") {
-    stickers.push({
-      id: `ai-badge-${Date.now()}`,
-      content: "HOT 🔥",
-      kind: "badge",
-      x: 50,
-      y: 18,
-      size: 18,
-      rotation: 0,
-      opacity: 1,
-      bgColor: "#dc2626",
-      textColor: "#ffffff",
-      animation: "pulse",
-      startTime: 0,
-      endTime: tCursor,
-    });
-  }
-
-  return {
-    clips,
-    texts,
-    stickers,
-    aspectRatio,
-    narrationScript: scenes.map((s) => `${s.title}. ${s.subtitle}`).join(" "),
-  };
+Return ONLY the JSON object:`;
 }
 
-export async function generateVideoWithAI(
-  prompt: string,
-  aspectRatio: AspectRatio,
-  tone: "energetic" | "cinematic" | "promo" | "educational",
-  geminiApiKey?: string
-): Promise<AiGeneratedProject> {
-  // If user optionally provided a free Gemini API key, enhance the storyboard using Gemini
-  if (geminiApiKey && geminiApiKey.trim()) {
-    try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(
-          geminiApiKey.trim()
-        )}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [
-              {
-                parts: [
-                  {
-                    text: `Create a 3-scene short video storyboard for: "${prompt}". Tone: ${tone}. Return ONLY valid JSON array of 3 objects with keys: "title" (max 5 words), "subtitle" (max 8 words), "emoji" (1 emoji), "dur" (number 3-5).`,
-                  },
-                ],
-              },
-            ],
-          }),
-        }
-      );
-      if (res.ok) {
-        const json = await res.json();
-        const raw = json?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-        const match = raw.match(/\[[\s\S]*\]/);
-        if (match) {
-          const parsed = JSON.parse(match[0]) as {
-            title: string;
-            subtitle: string;
-            emoji: string;
-            dur: number;
-          }[];
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            const clips: MediaClip[] = [];
-            const texts: TextLayer[] = [];
-            const stickers: StickerLayer[] = [];
-            let tCursor = 0;
+export function extractJsonEditPlan(rawText: string): AiEditPlan {
+  const cleaned = rawText
+    .replace(/```json/gi, "")
+    .replace(/```/g, "")
+    .trim();
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start === -1 || end === -1 || end <= start) {
+    throw new Error("AI response did not contain a valid JSON edit plan.");
+  }
+  const parsed = JSON.parse(cleaned.slice(start, end + 1)) as AiEditPlan;
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Parsed JSON is not a valid edit plan object.");
+  }
+  return parsed;
+}
 
-            parsed.slice(0, 5).forEach((sc, idx) => {
-              const dur = Math.min(8, Math.max(2.5, Number(sc.dur) || 3.5));
-              const start = tCursor;
-              const end = Number((tCursor + dur).toFixed(2));
-              tCursor = end;
-
-              clips.push({
-                id: `ai-clip-${Date.now()}-${idx}`,
-                name: `AI Scene ${idx + 1}`,
-                type: "color",
-                url: "",
-                bgGradient: SCENE_GRADIENTS[idx % SCENE_GRADIENTS.length],
-                duration: dur,
-                trimStart: 0,
-                trimEnd: dur,
-                volume: 1,
-                muted: false,
-                speed: 1,
-                filter: tone === "cinematic" ? "cinematic" : "bright",
-                adjustments: { ...DEFAULT_ADJUSTMENTS },
-                transition: "zoom",
-              });
-
-              texts.push({
-                id: `ai-txt-main-${Date.now()}-${idx}`,
-                text: String(sc.title || "").toUpperCase(),
-                x: 50,
-                y: 42,
-                fontSize: 34,
-                color: "#ffffff",
-                bgColor: "transparent",
-                fontFamily: "impact",
-                bold: true,
-                animation: "pop",
-                startTime: start,
-                endTime: end,
-                rotation: 0,
-                opacity: 1,
-              });
-
-              texts.push({
-                id: `ai-txt-sub-${Date.now()}-${idx}`,
-                text: String(sc.subtitle || ""),
-                x: 50,
-                y: 62,
-                fontSize: 18,
-                color: "#fef08a",
-                bgColor: "rgba(0,0,0,0.55)",
-                fontFamily: "sans",
-                bold: true,
-                animation: "slide-up",
-                startTime: Number((start + 0.3).toFixed(2)),
-                endTime: end,
-                rotation: 0,
-                opacity: 1,
-              });
-
-              stickers.push({
-                id: `ai-stk-${Date.now()}-${idx}`,
-                content: sc.emoji || "✨",
-                kind: "emoji",
-                x: 78,
-                y: 22,
-                size: 46,
-                rotation: 6,
-                opacity: 1,
-                animation: "bounce",
-                startTime: start,
-                endTime: end,
-              });
-            });
-
-            return {
-              clips,
-              texts,
-              stickers,
-              aspectRatio,
-              narrationScript: parsed.map((p) => `${p.title}. ${p.subtitle}`).join(" "),
-            };
-          }
-        }
-      }
-    } catch {
-      // Fallback to built-in free AI engine
-    }
+export async function callConnectedAI(
+  config: AiConnectionConfig,
+  userRequest: string,
+  summary: TimelineSummary
+): Promise<AiEditPlan> {
+  if (!config.apiKey.trim()) {
+    throw new Error(
+      "Koi AI connected nahi hai! Pehle AI Settings me apni API key daalein ya 'Bridge (No Key)' mode use karein."
+    );
   }
 
-  return buildSmartScenesOffline(prompt, aspectRatio, tone);
+  const res = await fetch("/api/ai", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      provider: config.provider,
+      apiKey: config.apiKey.trim(),
+      model: config.model.trim(),
+      baseUrl: config.baseUrl?.trim(),
+      systemPrompt: SYSTEM_SCHEMA_PROMPT,
+      userPrompt: `CURRENT PROJECT STATE:\n${JSON.stringify(summary)}\n\nUSER REQUEST:\n${userRequest}`,
+    }),
+  });
+
+  const data = (await res.json().catch(() => ({}))) as { text?: string; error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `AI request failed (${res.status})`);
+  }
+  if (!data.text) {
+    throw new Error("AI provider returned an empty response.");
+  }
+  return extractJsonEditPlan(data.text);
+}
+
+export function planToMaterializedEdits(
+  plan: AiEditPlan,
+  fallbackDuration: number
+): {
+  clips?: MediaClip[];
+  texts?: TextLayer[];
+  stickers?: StickerLayer[];
+  aspectRatio?: AspectRatio;
+  setFilter?: FilterPreset;
+  setTransition?: TransitionType;
+  setSpeed?: number;
+  reply: string;
+} {
+  const now = Date.now();
+  const baseDur = Math.max(5, fallbackDuration || 6);
+  const result: ReturnType<typeof planToMaterializedEdits> = {
+    reply: plan.reply || "AI edit plan applied!",
+    aspectRatio: plan.aspectRatio,
+    setFilter: plan.setFilter,
+    setTransition: plan.setTransition,
+    setSpeed: plan.setSpeed,
+  };
+
+  if (Array.isArray(plan.replaceScenes) && plan.replaceScenes.length > 0) {
+    const clips: MediaClip[] = [];
+    const texts: TextLayer[] = [];
+    const stickers: StickerLayer[] = [];
+    let cursor = 0;
+
+    plan.replaceScenes.slice(0, 8).forEach((sc, idx) => {
+      const dur = Math.min(12, Math.max(2, Number(sc.duration) || 3.5));
+      const start = cursor;
+      const end = Number((cursor + dur).toFixed(2));
+      cursor = end;
+
+      clips.push({
+        id: `ai-clip-${now}-${idx}`,
+        name: `AI Scene ${idx + 1}`,
+        type: "color",
+        url: "",
+        bgGradient: sc.gradient || SCENE_GRADIENTS[idx % SCENE_GRADIENTS.length],
+        duration: dur,
+        trimStart: 0,
+        trimEnd: dur,
+        volume: 1,
+        muted: false,
+        speed: 1,
+        filter: sc.filter || plan.setFilter || "bright",
+        adjustments: { ...DEFAULT_ADJUSTMENTS },
+        transition: sc.transition || plan.setTransition || "zoom",
+        transform: { ...DEFAULT_TRANSFORM },
+      });
+
+      if (sc.title) {
+        texts.push({
+          id: `ai-txt-main-${now}-${idx}`,
+          text: String(sc.title).toUpperCase(),
+          x: 50,
+          y: 42,
+          fontSize: 36,
+          color: "#ffffff",
+          bgColor: "transparent",
+          fontFamily: "impact",
+          bold: true,
+          animation: idx === 0 ? "pop" : "slide-up",
+          startTime: start,
+          endTime: end,
+          rotation: 0,
+          opacity: 1,
+        });
+      }
+
+      if (sc.subtitle) {
+        texts.push({
+          id: `ai-txt-sub-${now}-${idx}`,
+          text: String(sc.subtitle),
+          x: 50,
+          y: 62,
+          fontSize: 18,
+          color: "#fde047",
+          bgColor: "rgba(0,0,0,0.6)",
+          fontFamily: "sans",
+          bold: true,
+          animation: "fade-in",
+          startTime: Number((start + 0.3).toFixed(2)),
+          endTime: end,
+          rotation: 0,
+          opacity: 1,
+        });
+      }
+
+      if (sc.emoji) {
+        stickers.push({
+          id: `ai-stk-${now}-${idx}`,
+          content: String(sc.emoji),
+          kind: "emoji",
+          x: idx % 2 === 0 ? 78 : 22,
+          y: 22,
+          size: 46,
+          rotation: idx % 2 === 0 ? 8 : -8,
+          opacity: 1,
+          animation: "bounce",
+          startTime: start,
+          endTime: end,
+        });
+      }
+    });
+
+    result.clips = clips;
+    result.texts = texts;
+    result.stickers = stickers;
+  }
+
+  if (Array.isArray(plan.addTexts) && plan.addTexts.length > 0) {
+    result.texts = [
+      ...(result.texts || []),
+      ...plan.addTexts.map((t, i) => ({
+        id: `ai-addtxt-${now}-${i}`,
+        text: String(t.text || ""),
+        x: typeof t.x === "number" ? t.x : 50,
+        y: typeof t.y === "number" ? t.y : 50,
+        fontSize: typeof t.fontSize === "number" ? t.fontSize : 32,
+        color: t.color || "#ffffff",
+        bgColor: t.bgColor || "transparent",
+        fontFamily: t.fontFamily || "impact",
+        bold: true,
+        animation: t.animation || "pop",
+        startTime: typeof t.startTime === "number" ? t.startTime : 0,
+        endTime: typeof t.endTime === "number" ? t.endTime : baseDur,
+        rotation: 0,
+        opacity: 1,
+      })),
+    ];
+  }
+
+  if (Array.isArray(plan.addStickers) && plan.addStickers.length > 0) {
+    result.stickers = [
+      ...(result.stickers || []),
+      ...plan.addStickers.map((s, i) => ({
+        id: `ai-addstk-${now}-${i}`,
+        content: String(s.content || "✨"),
+        kind: s.kind || (String(s.content || "").length > 3 ? "badge" : "emoji"),
+        x: typeof s.x === "number" ? s.x : 50,
+        y: typeof s.y === "number" ? s.y : 26,
+        size: typeof s.size === "number" ? s.size : s.kind === "badge" ? 18 : 46,
+        rotation: 0,
+        opacity: 1,
+        bgColor: s.bgColor,
+        textColor: s.textColor,
+        animation: s.animation || "pop",
+        startTime: typeof s.startTime === "number" ? s.startTime : 0,
+        endTime: typeof s.endTime === "number" ? s.endTime : baseDur,
+      })),
+    ];
+  }
+
+  return result;
 }
 
 export function generateTimedCaptions(
@@ -335,59 +354,4 @@ export function generateTimedCaptions(
     rotation: 0,
     opacity: 1,
   }));
-}
-
-export interface AiCommandAction {
-  reply: string;
-  setRatio?: AspectRatio;
-  setFilter?: FilterPreset;
-  setTransition?: TransitionType;
-  setSpeed?: number;
-  addText?: string;
-  addSticker?: string;
-}
-
-export function parseAiEditCommand(input: string): AiCommandAction {
-  const lower = input.toLowerCase();
-
-  if (lower.includes("9:16") || lower.includes("reel") || lower.includes("short") || lower.includes("vertical")) {
-    return { reply: "Canvas ratio ko 9:16 (Reels/Shorts) par set kar diya hai!", setRatio: "9:16" };
-  }
-  if (lower.includes("16:9") || lower.includes("youtube") || lower.includes("landscape")) {
-    return { reply: "Canvas ratio ko 16:9 (YouTube) par set kar diya hai!", setRatio: "16:9" };
-  }
-  if (lower.includes("1:1") || lower.includes("square")) {
-    return { reply: "Canvas ratio ko 1:1 (Square) par set kar diya hai!", setRatio: "1:1" };
-  }
-
-  if (lower.includes("cyberpunk")) return { reply: "Cyberpunk filter apply kar diya!", setFilter: "cyberpunk" };
-  if (lower.includes("vintage")) return { reply: "Vintage Film filter apply kar diya!", setFilter: "vintage" };
-  if (lower.includes("black") || lower.includes("b&w") || lower.includes("noir") || lower.includes("grayscale")) {
-    return { reply: "Black & White Noir filter apply kar diya!", setFilter: "grayscale" };
-  }
-  if (lower.includes("warm")) return { reply: "Warm Sunset filter apply kar diya!", setFilter: "warm" };
-  if (lower.includes("cinematic")) return { reply: "Cinematic filter apply kar diya!", setFilter: "cinematic" };
-
-  if (lower.includes("fade")) return { reply: "Fade In transition lagaya gaya!", setTransition: "fade" };
-  if (lower.includes("zoom")) return { reply: "Zoom In transition lagaya gaya!", setTransition: "zoom" };
-  if (lower.includes("flash")) return { reply: "Flash transition lagaya gaya!", setTransition: "flash" };
-
-  if (lower.includes("2x") || lower.includes("fast")) return { reply: "Playback speed 2x kar di hai!", setSpeed: 2 };
-  if (lower.includes("1.5x")) return { reply: "Playback speed 1.5x kar di hai!", setSpeed: 1.5 };
-  if (lower.includes("slow") || lower.includes("0.5x")) return { reply: "Slow motion 0.5x kar diya hai!", setSpeed: 0.5 };
-
-  if (lower.includes("fire") || lower.includes("aag")) return { reply: "🔥 sticker add kar diya!", addSticker: "🔥" };
-  if (lower.includes("heart") || lower.includes("dil")) return { reply: "❤️ sticker add kar diya!", addSticker: "❤️" };
-  if (lower.includes("subscribe")) return { reply: "SUBSCRIBE badge add kar diya!", addSticker: "SUBSCRIBE" };
-  if (lower.includes("rocket")) return { reply: "🚀 sticker add kar diya!", addSticker: "🚀" };
-
-  const textMatch = input.match(/(?:add text|text|likho|write)\s+["']?([^"']+)["']?/i);
-  if (textMatch && textMatch[1]) {
-    return { reply: `"${textMatch[1]}" text layer add kar diya!`, addText: textMatch[1].trim() };
-  }
-
-  return {
-    reply:
-      'Command try karein jaise: "9:16 kar do", "cyberpunk filter", "add text Subscribe", "fade transition", "add fire sticker", ya "slow motion 0.5x".',
-  };
 }

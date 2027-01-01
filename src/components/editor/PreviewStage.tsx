@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { buildFilterString } from "@/data/presets";
+import { buildFilterString, DEFAULT_TRANSFORM } from "@/data/presets";
 import {
   AspectRatio,
   LayerAnimation,
@@ -102,20 +102,28 @@ export default function PreviewStage({
     ? buildFilterString(activeClip.filter, activeClip.adjustments)
     : "none";
 
+  const tr = activeClip?.transform || DEFAULT_TRANSFORM;
+
   // Transition CSS for preview
-  let transOpacity = 1;
-  let transTransform = "none";
+  let transOpacity = tr.opacity;
+  const transTransformParts: string[] = [];
   let flashAlpha = 0;
   if (activeClip && activeClip.transition !== "none" && clipLocalTime < 0.8) {
     const tp = Math.min(1, Math.max(0, clipLocalTime / 0.8));
-    if (activeClip.transition === "fade") transOpacity = tp;
-    if (activeClip.transition === "zoom") transTransform = `scale(${1 + (1 - tp) * 0.25})`;
-    if (activeClip.transition === "slide-left") transTransform = `translateX(${(1 - tp) * 100}%)`;
-    if (activeClip.transition === "slide-right") transTransform = `translateX(${-(1 - tp) * 100}%)`;
+    if (activeClip.transition === "fade") transOpacity *= tp;
+    if (activeClip.transition === "zoom") transTransformParts.push(`scale(${1 + (1 - tp) * 0.25})`);
+    if (activeClip.transition === "slide-left") transTransformParts.push(`translateX(${(1 - tp) * 100}%)`);
+    if (activeClip.transition === "slide-right") transTransformParts.push(`translateX(${-(1 - tp) * 100}%)`);
     if (activeClip.transition === "flash" && clipLocalTime < 0.4) {
       flashAlpha = 1 - clipLocalTime / 0.4;
     }
   }
+  const clipTransformStr = [
+    ...transTransformParts,
+    `rotate(${tr.rotation}deg)`,
+    `scale(${tr.flipX ? -tr.scale : tr.scale}, ${tr.flipY ? -tr.scale : tr.scale})`,
+  ].join(" ");
+  const fitClass = tr.fitMode === "cover" ? "object-cover" : "object-contain";
 
   return (
     <div className="flex min-h-[240px] flex-1 items-center justify-center bg-[#07090f] p-3 sm:p-4">
@@ -158,11 +166,11 @@ export default function PreviewStage({
                 src={activeClip.url}
                 playsInline
                 muted={activeClip.muted}
-                className="h-full w-full object-contain"
+                className={`h-full w-full ${fitClass}`}
                 style={{
                   filter: clipFilter,
                   opacity: transOpacity,
-                  transform: transTransform,
+                  transform: clipTransformStr,
                 }}
               />
             )}
@@ -171,11 +179,11 @@ export default function PreviewStage({
               <img
                 src={activeClip.url}
                 alt={activeClip.name}
-                className="h-full w-full object-contain"
+                className={`h-full w-full ${fitClass}`}
                 style={{
                   filter: clipFilter,
                   opacity: transOpacity,
-                  transform: transTransform,
+                  transform: clipTransformStr,
                 }}
               />
             )}
@@ -186,7 +194,7 @@ export default function PreviewStage({
                   background: activeClip.bgGradient || "linear-gradient(135deg,#4f46e5,#ec4899)",
                   filter: clipFilter,
                   opacity: transOpacity,
-                  transform: transTransform,
+                  transform: clipTransformStr,
                 }}
               />
             )}
@@ -244,17 +252,24 @@ export default function PreviewStage({
                 onSelectTarget({ type: "text", id: layer.id });
                 setDragging({ kind: "text", id: layer.id });
               }}
-              className={`absolute z-20 cursor-move whitespace-pre-wrap rounded-lg px-2.5 py-1 text-center leading-tight transition-shadow ${fontClass} ${
+              className={`absolute z-20 cursor-move whitespace-pre-wrap rounded-lg px-2.5 py-1 leading-tight transition-shadow ${fontClass} ${
                 layer.bold ? "font-extrabold" : "font-normal"
-              } ${isSelected ? "ring-2 ring-violet-400 ring-offset-1 ring-offset-black/40" : ""}`}
+              } ${layer.italic ? "italic" : ""} ${
+                isSelected ? "ring-2 ring-violet-400 ring-offset-1 ring-offset-black/40" : ""
+              }`}
               style={{
                 left: `${layer.x}%`,
                 top: `${layer.y}%`,
+                textAlign: layer.align || "center",
                 transform: `translate(-50%, -50%) rotate(${layer.rotation}deg)`,
                 color: layer.color,
                 backgroundColor: layer.bgColor,
                 fontSize: `${Math.max(12, Math.round(layer.fontSize * 0.6))}px`,
                 opacity: layer.opacity * Number(animCss.opacity ?? 1),
+                WebkitTextStroke:
+                  layer.strokeWidth && layer.strokeWidth > 0 && layer.strokeColor !== "transparent"
+                    ? `${layer.strokeWidth * 0.5}px ${layer.strokeColor || "#000000"}`
+                    : undefined,
                 textShadow: "1px 2px 6px rgba(0,0,0,0.8)",
                 maxWidth: "90%",
                 ...animCss,
@@ -293,7 +308,9 @@ export default function PreviewStage({
                 left: `${st.x}%`,
                 top: `${st.y}%`,
                 opacity: st.opacity * Number(animCss.opacity ?? 1),
-                transform: `translate(-50%, -50%) rotate(${st.rotation}deg) ${animCss.transform || ""}`,
+                transform: `translate(-50%, -50%) rotate(${st.rotation}deg) ${
+                  st.flipX ? "scaleX(-1) " : ""
+                }${animCss.transform || ""}`,
               }}
             >
               {st.kind === "badge" ? (
