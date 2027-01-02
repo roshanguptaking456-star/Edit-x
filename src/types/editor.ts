@@ -166,4 +166,6 @@ export interface AiConnectionConfig {
   apiKey: string;
   model: string;
   baseUrl?: string;
+  verified?: boolean;
+  verifiedAt?: string;
 }

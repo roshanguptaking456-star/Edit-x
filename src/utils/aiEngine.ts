@@ -132,14 +132,39 @@ export function extractJsonEditPlan(rawText: string): AiEditPlan {
   return parsed;
 }
 
+export async function verifyAiConnection(
+  config: AiConnectionConfig
+): Promise<{ verified: boolean; message: string }> {
+  const res = await fetch("/api/ai", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      mode: "verify",
+      provider: config.provider,
+      apiKey: config.apiKey.trim(),
+      model: config.model.trim(),
+      baseUrl: config.baseUrl?.trim(),
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    verified?: boolean;
+    message?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.verified) {
+    throw new Error(data.error || "API key verify nahi hui. Sahi key daalein.");
+  }
+  return { verified: true, message: data.message || "API key verified!" };
+}
+
 export async function callConnectedAI(
   config: AiConnectionConfig,
   userRequest: string,
   summary: TimelineSummary
 ): Promise<AiEditPlan> {
-  if (!config.apiKey.trim()) {
+  if (!config.apiKey.trim() || !config.verified) {
     throw new Error(
-      "Koi AI connected nahi hai! Pehle AI Settings me apni API key daalein ya 'Bridge (No Key)' mode use karein."
+      "Pehle apni asli API key daal kar 'Verify & Connect' par click karein, ya 'MCP' / 'Web AI' tab use karein."
     );
   }
 
@@ -147,6 +172,7 @@ export async function callConnectedAI(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
+      mode: "chat",
       provider: config.provider,
       apiKey: config.apiKey.trim(),
       model: config.model.trim(),
