@@ -1,7 +1,14 @@
 export type AspectRatio = "16:9" | "9:16" | "1:1" | "4:5";
 
-export type ExportResolution = "720p" | "1080p";
+export type ExportResolution = "720p" | "1080p" | "4k";
 export type ExportFps = 24 | 30 | 60;
+export type ExportFormat = "auto" | "mp4" | "webm";
+
+export interface ChromaKeyConfig {
+  enabled: boolean;
+  color: string; // hex e.g. #00ff00
+  similarity: number; // 10 - 150
+}
 
 export type FilterPreset =
   | "none"
@@ -68,6 +75,7 @@ export interface MediaClip {
   adjustments: ColorAdjustments;
   transition: TransitionType;
   transform?: ClipTransform;
+  chromaKey?: ChromaKeyConfig;
 }
 
 export interface TextLayer {

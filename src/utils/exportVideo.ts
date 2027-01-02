@@ -2,6 +2,7 @@ import { buildFilterString, DEFAULT_TRANSFORM } from "@/data/presets";
 import {
   AspectRatio,
   AudioTrackItem,
+  ExportFormat,
   ExportFps,
   ExportResolution,
   LayerAnimation,
@@ -10,11 +11,72 @@ import {
   TextLayer,
 } from "@/types/editor";
 
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace("#", "");
+  if (clean.length !== 6) return [0, 255, 0];
+  return [
+    parseInt(clean.slice(0, 2), 16) || 0,
+    parseInt(clean.slice(2, 4), 16) || 255,
+    parseInt(clean.slice(4, 6), 16) || 0,
+  ];
+}
+
+function applyChromaKeyToCanvas(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  keyColor: string,
+  similarity: number
+) {
+  const imgData = ctx.getImageData(0, 0, width, height);
+  const d = imgData.data;
+  const [kr, kg, kb] = hexToRgb(keyColor);
+  const thresh = Math.max(10, similarity);
+  for (let i = 0; i < d.length; i += 4) {
+    const dr = d[i] - kr;
+    const dg = d[i + 1] - kg;
+    const db = d[i + 2] - kb;
+    const dist = Math.sqrt(dr * dr + dg * dg + db * db);
+    if (dist < thresh) {
+      d[i + 3] = 0;
+    } else if (dist < thresh + 25) {
+      d[i + 3] = Math.round(((dist - thresh) / 25) * d[i + 3]);
+    }
+  }
+  ctx.putImageData(imgData, 0, 0);
+}
+
+function pickSupportedMime(format: ExportFormat = "auto"): {
+  mimeType: string;
+  ext: "mp4" | "webm";
+} {
+  const mp4Candidates = [
+    "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+    "video/mp4;codecs=avc1",
+    "video/mp4",
+  ];
+  const webmCandidates = [
+    "video/webm;codecs=vp9,opus",
+    "video/webm;codecs=vp9",
+    "video/webm",
+  ];
+
+  if (format === "mp4" || format === "auto") {
+    for (const mime of mp4Candidates) {
+      if (MediaRecorder.isTypeSupported(mime)) return { mimeType: mime, ext: "mp4" };
+    }
+  }
+  for (const mime of webmCandidates) {
+    if (MediaRecorder.isTypeSupported(mime)) return { mimeType: mime, ext: "webm" };
+  }
+  return { mimeType: "video/webm", ext: "webm" };
+}
+
 function getCanvasSize(
   aspectRatio: AspectRatio,
   resolution: ExportResolution = "720p"
 ): { width: number; height: number } {
-  const mult = resolution === "1080p" ? 1.5 : 1;
+  const mult = resolution === "4k" ? 3 : resolution === "1080p" ? 1.5 : 1;
   switch (aspectRatio) {
     case "9:16":
       return { width: Math.round(720 * mult), height: Math.round(1280 * mult) };
@@ -108,6 +170,7 @@ export interface ExportOptions {
   aspectRatio: AspectRatio;
   resolution?: ExportResolution;
   fps?: ExportFps;
+  format?: ExportFormat;
   clips: MediaClip[];
   texts: TextLayer[];
   stickers: StickerLayer[];
@@ -116,11 +179,12 @@ export interface ExportOptions {
   onProgress: (pct: number) => void;
 }
 
-export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
+export async function exportProjectVideo(opts: ExportOptions): Promise<{ format: "mp4" | "webm" }> {
   const {
     aspectRatio,
     resolution = "720p",
     fps = 30,
+    format = "auto",
     clips,
     texts,
     stickers,
@@ -198,13 +262,12 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
     dest.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
   }
 
-  const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
-    ? "video/webm;codecs=vp9"
-    : "video/webm";
+  const picked = pickSupportedMime(format);
 
   const recorder = new MediaRecorder(stream, {
-    mimeType,
-    videoBitsPerSecond: resolution === "1080p" ? 6_000_000 : 3_000_000,
+    mimeType: picked.mimeType,
+    videoBitsPerSecond:
+      resolution === "4k" ? 14_000_000 : resolution === "1080p" ? 6_000_000 : 3_000_000,
   });
   const chunks: BlobPart[] = [];
   recorder.ondataavailable = (e) => {
@@ -219,7 +282,7 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
     cursor += dur;
   });
 
-  const exportPromise = new Promise<void>((resolve, reject) => {
+  const exportPromise = new Promise<{ format: "mp4" | "webm" }>((resolve, reject) => {
     recorder.onstop = () => {
       activeAudioNodes.forEach((n) => n.audioEl.pause());
       loadedElements.forEach((m) => {
@@ -228,15 +291,17 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
       audioCtx.close().catch(() => {});
       stream.getTracks().forEach((t) => t.stop());
 
-      const blob = new Blob(chunks, { type: "video/webm" });
+      const blob = new Blob(chunks, {
+        type: picked.ext === "mp4" ? "video/mp4" : "video/webm",
+      });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `edit-x-${resolution}-${fps}fps-${Date.now()}.webm`;
+      a.download = `edit-x-${resolution}-${fps}fps-${Date.now()}.${picked.ext}`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 2000);
       onProgress(100);
-      resolve();
+      resolve({ format: picked.ext });
     };
     recorder.onerror = () => reject(new Error("MediaRecorder encountered an error."));
   });
@@ -331,6 +396,15 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
           height,
           tr.fitMode
         );
+        if (clip.chromaKey?.enabled) {
+          applyChromaKeyToCanvas(
+            ctx,
+            width,
+            height,
+            clip.chromaKey.color,
+            clip.chromaKey.similarity
+          );
+        }
       } else if (media.kind === "image") {
         drawFittedImage(
           ctx,
@@ -341,6 +415,15 @@ export async function exportProjectVideo(opts: ExportOptions): Promise<void> {
           height,
           tr.fitMode
         );
+        if (clip.chromaKey?.enabled) {
+          applyChromaKeyToCanvas(
+            ctx,
+            width,
+            height,
+            clip.chromaKey.color,
+            clip.chromaKey.similarity
+          );
+        }
       } else {
         const grad = ctx.createLinearGradient(-width / 2, -height / 2, width / 2, height / 2);
         grad.addColorStop(0, "#312e81");

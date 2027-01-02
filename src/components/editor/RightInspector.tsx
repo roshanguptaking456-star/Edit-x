@@ -4,6 +4,7 @@ import { ANIMATION_PRESETS, DEFAULT_TRANSFORM, TEXT_STYLE_PRESETS } from "@/data
 import {
   AspectRatio,
   AudioTrackItem,
+  ExportFormat,
   ExportFps,
   ExportResolution,
   LayerAnimation,
@@ -35,6 +36,8 @@ interface RightInspectorProps {
   onExportResolutionChange: (res: ExportResolution) => void;
   exportFps: ExportFps;
   onExportFpsChange: (fps: ExportFps) => void;
+  exportFormat: ExportFormat;
+  onExportFormatChange: (fmt: ExportFormat) => void;
   totalDuration: number;
   selectedTarget: { type: "clip" | "text" | "sticker" | "audio"; id: string } | null;
   selectedClip: MediaClip | null;
@@ -62,6 +65,8 @@ export default function RightInspector({
   onExportResolutionChange,
   exportFps,
   onExportFpsChange,
+  exportFormat,
+  onExportFormatChange,
   totalDuration,
   selectedTarget,
   selectedClip,
@@ -302,6 +307,71 @@ export default function RightInspector({
                 >
                   <Snowflake className="h-3.5 w-3.5" /> Freeze Current Frame
                 </button>
+              </div>
+            )}
+
+            {/* Free Background Removal Alternative: Chroma Key (Green Screen) */}
+            {(selectedClip.type === "video" || selectedClip.type === "image") && (
+              <div className="space-y-2 border-t border-white/10 pt-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-semibold uppercase text-emerald-300">
+                    Chroma Key (Green Screen)
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(selectedClip.chromaKey?.enabled)}
+                    onChange={(e) =>
+                      onUpdateClip(selectedClip.id, {
+                        chromaKey: {
+                          enabled: e.target.checked,
+                          color: selectedClip.chromaKey?.color || "#00ff00",
+                          similarity: selectedClip.chromaKey?.similarity || 70,
+                        },
+                      })
+                    }
+                    className="h-3.5 w-3.5 accent-emerald-500"
+                  />
+                </div>
+                {selectedClip.chromaKey?.enabled && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-[10px] text-gray-400">Key Color</label>
+                      <input
+                        type="color"
+                        value={selectedClip.chromaKey.color}
+                        onChange={(e) =>
+                          onUpdateClip(selectedClip.id, {
+                            chromaKey: {
+                              ...selectedClip.chromaKey!,
+                              color: e.target.value,
+                            },
+                          })
+                        }
+                        className="mt-0.5 h-6 w-full cursor-pointer rounded bg-transparent"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-gray-400">
+                        Strength: {selectedClip.chromaKey.similarity}
+                      </label>
+                      <input
+                        type="range"
+                        min={15}
+                        max={150}
+                        value={selectedClip.chromaKey.similarity}
+                        onChange={(e) =>
+                          onUpdateClip(selectedClip.id, {
+                            chromaKey: {
+                              ...selectedClip.chromaKey!,
+                              similarity: Number(e.target.value),
+                            },
+                          })
+                        }
+                        className="w-full accent-emerald-500"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -725,23 +795,33 @@ export default function RightInspector({
 
       {/* Export Settings & Action */}
       <div className="mt-5 space-y-2.5 border-t border-white/10 pt-4">
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-3 gap-1.5">
           <select
             value={exportResolution}
             onChange={(e) => onExportResolutionChange(e.target.value as ExportResolution)}
-            className="rounded-lg border border-white/10 bg-[#171b29] px-2 py-1.5 text-[11px] outline-none"
+            className="rounded-lg border border-white/10 bg-[#171b29] px-1.5 py-1.5 text-[10px] outline-none"
           >
             <option value="720p">720p HD</option>
-            <option value="1080p">1080p Full HD</option>
+            <option value="1080p">1080p</option>
+            <option value="4k">4K UHD</option>
           </select>
           <select
             value={exportFps}
             onChange={(e) => onExportFpsChange(Number(e.target.value) as ExportFps)}
-            className="rounded-lg border border-white/10 bg-[#171b29] px-2 py-1.5 text-[11px] outline-none"
+            className="rounded-lg border border-white/10 bg-[#171b29] px-1.5 py-1.5 text-[10px] outline-none"
           >
             <option value={24}>24 fps</option>
             <option value={30}>30 fps</option>
             <option value={60}>60 fps</option>
+          </select>
+          <select
+            value={exportFormat}
+            onChange={(e) => onExportFormatChange(e.target.value as ExportFormat)}
+            className="rounded-lg border border-white/10 bg-[#171b29] px-1.5 py-1.5 text-[10px] outline-none"
+          >
+            <option value="auto">Auto MP4</option>
+            <option value="mp4">MP4</option>
+            <option value="webm">WebM</option>
           </select>
         </div>
 
@@ -759,7 +839,7 @@ export default function RightInspector({
           className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 py-3 text-sm font-semibold text-white shadow-lg transition hover:from-violet-500 hover:to-indigo-500 disabled:cursor-not-allowed disabled:opacity-40"
         >
           <Download className="h-4 w-4" />
-          {isExporting ? `Exporting ${exportProgress}%...` : "Export Video (WebM)"}
+          {isExporting ? `Exporting ${exportProgress}%...` : "Export Video"}
         </button>
 
         {isExporting && (

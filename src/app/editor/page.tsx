@@ -12,6 +12,7 @@ import {
   AspectRatio,
   AudioTrackItem,
   EditorTemplate,
+  ExportFormat,
   ExportFps,
   ExportResolution,
   LayerAnimation,
@@ -27,7 +28,7 @@ import {
   TimelineSummary,
 } from "@/utils/aiEngine";
 import { loadProjectFromDB, saveProjectToDB } from "@/utils/projectStorage";
-import { ArrowLeft, Check, Pause, Play, Redo2, Save, SkipBack, Undo2 } from "lucide-react";
+import { ArrowLeft, Check, FileDown, FileUp, Pause, Play, Redo2, Save, SkipBack, Undo2 } from "lucide-react";
 
 type EditorSnapshot = {
   clips: MediaClip[];
@@ -121,6 +122,7 @@ function EditorWorkspace() {
   const [exportProgress, setExportProgress] = useState(0);
   const [exportResolution, setExportResolution] = useState<ExportResolution>("720p");
   const [exportFps, setExportFps] = useState<ExportFps>(30);
+  const [exportFormat, setExportFormat] = useState<ExportFormat>("auto");
   const [statusMsg, setStatusMsg] = useState("");
   const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "idle">("idle");
   const hasLoadedRef = useRef(false);
@@ -611,10 +613,11 @@ function EditorWorkspace() {
     setExportProgress(0);
     setStatusMsg("");
     try {
-      await exportProjectVideo({
+      const res = await exportProjectVideo({
         aspectRatio,
         resolution: exportResolution,
         fps: exportFps,
+        format: exportFormat,
         clips,
         texts,
         stickers,
@@ -622,7 +625,7 @@ function EditorWorkspace() {
         totalDuration,
         onProgress: setExportProgress,
       });
-      setStatusMsg(`Exported ${exportResolution} ${exportFps}fps WebM!`);
+      setStatusMsg(`Exported ${exportResolution} ${exportFps}fps ${res.format.toUpperCase()}!`);
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "Export failed.");
     } finally {
@@ -836,6 +839,55 @@ function EditorWorkspace() {
     setStatusMsg("Project saved to browser storage!");
   }
 
+  function handleExportProjectJson() {
+    const payload = {
+      version: 1,
+      name: projectName,
+      aspectRatio,
+      clips,
+      texts,
+      stickers,
+      audioTracks,
+      exportedAt: new Date().toISOString(),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${projectName.toLowerCase().replace(/\s+/g, "-") || "edit-x"}.editx.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setStatusMsg("Project backup (.editx.json) downloaded!");
+  }
+
+  function handleImportProjectJson(file?: File) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const data = JSON.parse(String(reader.result || "{}")) as {
+          name?: string;
+          aspectRatio?: AspectRatio;
+          clips?: MediaClip[];
+          texts?: TextLayer[];
+          stickers?: StickerLayer[];
+          audioTracks?: AudioTrackItem[];
+        };
+        pushHistory();
+        if (data.name) setProjectName(data.name);
+        if (data.aspectRatio) setAspectRatio(data.aspectRatio);
+        if (Array.isArray(data.clips)) setClips(data.clips);
+        if (Array.isArray(data.texts)) setTexts(data.texts);
+        if (Array.isArray(data.stickers)) setStickers(data.stickers);
+        if (Array.isArray(data.audioTracks)) setAudioTracks(data.audioTracks);
+        setStatusMsg("Project backup imported!");
+      } catch {
+        setStatusMsg("Invalid .editx.json backup file.");
+      }
+    };
+    reader.readAsText(file);
+  }
+
   const selectedClip =
     selectedTarget?.type === "clip"
       ? clips.find((c) => c.id === selectedTarget.id) || activeClip
@@ -888,6 +940,28 @@ function EditorWorkspace() {
           >
             <Save className="h-3.5 w-3.5" /> Save
           </button>
+          <button
+            onClick={handleExportProjectJson}
+            title="Download project backup (.editx.json)"
+            className="rounded-lg border border-white/10 bg-white/5 p-2 text-gray-300 hover:bg-white/10"
+          >
+            <FileDown className="h-4 w-4" />
+          </button>
+          <label
+            title="Import project backup (.editx.json)"
+            className="cursor-pointer rounded-lg border border-white/10 bg-white/5 p-2 text-gray-300 hover:bg-white/10"
+          >
+            <FileUp className="h-4 w-4" />
+            <input
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={(e) => {
+                handleImportProjectJson(e.target.files?.[0]);
+                e.target.value = "";
+              }}
+            />
+          </label>
           <button
             onClick={handleUndo}
             disabled={undoStack.length === 0}
@@ -1021,6 +1095,8 @@ function EditorWorkspace() {
           onExportResolutionChange={setExportResolution}
           exportFps={exportFps}
           onExportFpsChange={setExportFps}
+          exportFormat={exportFormat}
+          onExportFormatChange={setExportFormat}
           totalDuration={totalDuration}
           selectedTarget={selectedTarget}
           selectedClip={selectedClip}

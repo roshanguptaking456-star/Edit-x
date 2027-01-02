@@ -18,11 +18,13 @@ import {
   Copy,
   Link2,
   Loader2,
+  Mic,
   PlugZap,
   Radio,
   Send,
   ShieldCheck,
   Sparkles,
+  Square,
   Unplug,
 } from "lucide-react";
 
@@ -97,8 +99,11 @@ export default function AiCopilotPanel({
   const [bridgeJsonInput, setBridgeJsonInput] = useState("");
   const [copiedPrompt, setCopiedPrompt] = useState(false);
 
-  // Auto-Captions state
+  // Auto-Captions & Live Speech-to-Text state
   const [captionScript, setCaptionScript] = useState("");
+  const [speechLang, setSpeechLang] = useState<"en-US" | "hi-IN" | "ne-NP">("hi-IN");
+  const [isListening, setIsListening] = useState(false);
+  const speechRecRef = useRef<{ stop: () => void } | null>(null);
 
   const isVerified = Boolean(config.verified && config.apiKey.trim());
   const providerMeta = AI_PROVIDERS.find((p) => p.id === config.provider) || AI_PROVIDERS[0];
@@ -569,17 +574,110 @@ export default function AiCopilotPanel({
         </div>
       )}
 
-      {/* AUTO CAPTIONS MODE */}
+      {/* AUTO CAPTIONS & FREE SPEECH-TO-TEXT MODE */}
       {mode === "captions" && (
         <div className="space-y-2.5">
           <p className="text-[11px] text-gray-400">
-            Apni script paste karein — timed CapCut-style subtitle layers ban jayenge.
+            <strong>Free Whisper Alternative:</strong> Mic se bolkar live captions banayein (English / Hindi / Nepali) ya script paste karein.
           </p>
+
+          <div className="flex gap-1.5">
+            <select
+              value={speechLang}
+              onChange={(e) => setSpeechLang(e.target.value as typeof speechLang)}
+              className="rounded-lg border border-white/10 bg-[#171b29] px-2 py-1.5 text-[11px] outline-none"
+            >
+              <option value="hi-IN">Hindi</option>
+              <option value="ne-NP">Nepali</option>
+              <option value="en-US">English</option>
+            </select>
+            <button
+              onClick={() => {
+                setErrorMsg("");
+                if (isListening && speechRecRef.current) {
+                  speechRecRef.current.stop();
+                  setIsListening(false);
+                  return;
+                }
+                const win = window as unknown as {
+                  SpeechRecognition?: new () => {
+                    lang: string;
+                    continuous: boolean;
+                    interimResults: boolean;
+                    onresult: (ev: {
+                      resultIndex: number;
+                      results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+                    }) => void;
+                    onerror: () => void;
+                    onend: () => void;
+                    start: () => void;
+                    stop: () => void;
+                  };
+                  webkitSpeechRecognition?: new () => {
+                    lang: string;
+                    continuous: boolean;
+                    interimResults: boolean;
+                    onresult: (ev: {
+                      resultIndex: number;
+                      results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+                    }) => void;
+                    onerror: () => void;
+                    onend: () => void;
+                    start: () => void;
+                    stop: () => void;
+                  };
+                };
+                const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
+                if (!SpeechRec) {
+                  setErrorMsg(
+                    "Is browser me Web Speech API supported nahi hai. Chrome ya Edge use karein."
+                  );
+                  return;
+                }
+                const rec = new SpeechRec();
+                rec.lang = speechLang;
+                rec.continuous = true;
+                rec.interimResults = false;
+                rec.onresult = (ev) => {
+                  let chunk = "";
+                  for (let i = ev.resultIndex; i < ev.results.length; i++) {
+                    if (ev.results[i].isFinal) {
+                      chunk += ev.results[i][0].transcript + ". ";
+                    }
+                  }
+                  if (chunk) {
+                    setCaptionScript((prev) => `${prev}${prev ? " " : ""}${chunk}`.trim());
+                  }
+                };
+                rec.onerror = () => setIsListening(false);
+                rec.onend = () => setIsListening(false);
+                speechRecRef.current = rec;
+                rec.start();
+                setIsListening(true);
+              }}
+              className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-[11px] font-semibold text-white ${
+                isListening
+                  ? "animate-pulse bg-rose-600 hover:bg-rose-500"
+                  : "bg-emerald-600 hover:bg-emerald-500"
+              }`}
+            >
+              {isListening ? (
+                <>
+                  <Square className="h-3 w-3" /> Stop Mic
+                </>
+              ) : (
+                <>
+                  <Mic className="h-3 w-3" /> Live Voice-to-Text
+                </>
+              )}
+            </button>
+          </div>
+
           <textarea
             value={captionScript}
             onChange={(e) => setCaptionScript(e.target.value)}
             rows={4}
-            placeholder="Line 1. Line 2. Line 3..."
+            placeholder="Boli hui text ya apni script yahan dikhegi..."
             className="w-full rounded-xl border border-white/10 bg-[#171b29] p-2.5 text-xs outline-none focus:border-violet-500"
           />
           <button
@@ -591,7 +689,7 @@ export default function AiCopilotPanel({
             disabled={!captionScript.trim()}
             className="w-full rounded-xl bg-violet-600 py-2 text-xs font-semibold hover:bg-violet-500 disabled:opacity-40"
           >
-            + Generate Timed Captions
+            + Add Timed Captions to Timeline
           </button>
         </div>
       )}
